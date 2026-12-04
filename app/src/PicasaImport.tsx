@@ -16,8 +16,8 @@ function Progress({ what, done, total }: { what: string; done: number; total: nu
       <p style={{ margin: '0 0 8px', fontSize: 14 }}>
         {what}{total > 0 && <> <b>{fmt(done)}</b> z {fmt(total)} ({pct}%)</>}
       </p>
-      <div role="progressbar" aria-label={what} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} style={{ height: 8, borderRadius: 4, background: 'var(--tonal)', overflow: 'hidden' }}>
-        <div style={{ width: `${total > 0 ? pct : 3}%`, height: '100%', background: 'var(--accent)', transition: 'width .2s' }} />
+      <div className="comet-track" role="progressbar" aria-label={what} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} style={{ height: 8, }}>
+        <div className="comet" style={{ width: `${total > 0 ? pct : 3}%` }} />
       </div>
     </div>
   )

@@ -99,8 +99,8 @@ export function ContentSearch({ onResults, onClose, say }: {
                   {pending <= 0 ? 'Wszystkie zdjęcia są zaindeksowane.' : st.running ? 'Indeksuję zdjęcia w tle…' : st.indexed === 0 ? 'Zdjęcia nie zostały jeszcze zaindeksowane.' : 'Część zdjęć czeka na zaindeksowanie.'}{' '}
                   <b>{st.indexed.toLocaleString('pl-PL')}</b> z {st.total.toLocaleString('pl-PL')} ({pct}%)
                 </p>
-                <div role="progressbar" aria-label="Postęp indeksowania" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} style={{ height: 6, borderRadius: 3, background: 'var(--tonal)', overflow: 'hidden' }}>
-                  <div style={{ width: `${pct}%`, height: '100%', background: 'var(--accent)', transition: 'width .3s' }} />
+                <div className="comet-track" role="progressbar" aria-label="Postęp indeksowania" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} style={{ height: 6, }}>
+                  <div className="comet" style={{ width: `${pct}%` }} />
                 </div>
                 {(pending > 0 || st.running) && (
                   <button className="chip" style={{ marginTop: 10 }} onClick={toggleIndex}>

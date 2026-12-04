@@ -178,8 +178,8 @@ export function Duplicates({ all, locked, onLockedChanged, suspended, onOpen, on
         {busy && (
           <div style={{ marginTop: 10 }} role="status">
             <div style={{ fontSize: 13, marginBottom: 6 }}>{progress && progress[1] > 0 ? <>Analizuję zdjęcia: <b>{fmt(progress[0])}</b> z {fmt(progress[1])} ({pct}%)</> : 'Porównuję zdjęcia…'}</div>
-            <div role="progressbar" aria-label="Postęp szukania duplikatów" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} style={{ height: 8, borderRadius: 4, background: 'var(--tonal)', overflow: 'hidden' }}>
-              <div style={{ width: `${progress && progress[1] > 0 ? pct : 3}%`, height: '100%', background: 'var(--accent)', transition: 'width .2s' }} />
+            <div className="comet-track" role="progressbar" aria-label="Postęp szukania duplikatów" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} style={{ height: 8, }}>
+              <div className="comet" style={{ width: `${progress && progress[1] > 0 ? pct : 3}%` }} />
             </div>
           </div>
         )}

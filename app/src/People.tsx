@@ -170,9 +170,9 @@ export function People({ say, ask, onOpenPerson, onChanged, faceSize = 150, onFa
               {prog?.grouping ? 'Grupuję twarze w osoby…' : st.running ? 'Analizuję zdjęcia na tym komputerze…' : pending <= 0 ? 'Wszystkie zdjęcia przeanalizowane' : st.scanned === 0 ? 'Analiza jeszcze nie ruszyła' : `${fmt(pending)} ${pl(pending, 'zdjęcie czeka', 'zdjęcia czekają', 'zdjęć czeka')} na analizę`}
               <span style={{ color: 'var(--muted)' }}> · {fmt(st.scanned)} z {fmt(st.photos)}</span>
             </div>
-            <div role="progressbar" aria-label="Postęp analizy twarzy" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
-              style={{ height: 6, borderRadius: 3, background: 'var(--tonal)', marginTop: 6, overflow: 'hidden' }}>
-              <div style={{ width: `${pct}%`, height: '100%', background: 'var(--accent)', transition: 'width .3s' }} />
+            <div className="comet-track" role="progressbar" aria-label="Postęp analizy twarzy" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
+              style={{ height: 6, marginTop: 6 }}>
+              <div className="comet" style={{ width: `${pct}%` }} />
             </div>
             {prog && !prog.finished && <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 4 }}>Przetworzono w tej sesji: {fmt(prog.done)} z {fmt(prog.total)}</div>}
           </div>

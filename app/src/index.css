@@ -187,16 +187,19 @@ details.sec > .sec-body { padding:0 14px 14px; }
 .pd-ico { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .pd-title { flex: 1; font-weight: 650; font-size: 14px; }
 .pd-btn { min-width: 32px; min-height: 32px; }
-.pd-bar { margin-top: 12px; height: 10px; border-radius: 99px; background: var(--tonal); overflow: hidden; }
-.pd-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #fff)); transition: width .6s var(--ease, ease-out); position: relative; overflow: hidden; }
-.pd-fill::after { content: ''; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 30%, rgba(255,255,255,.55) 50%, transparent 70%); transform: translateX(-100%); animation: pd-shine 1.6s linear infinite; }
-.pd-fill.pd-done { background: var(--ok, #2e9d5b); }
-.pd-fill.pd-done::after { animation: none; }
-.pd-fill.pd-halted { background: var(--warn); }
-.pd-fill.pd-halted::after { animation: none; }
+.pd-bar { margin-top: 12px; height: 10px; }
+/* Pasek postępu "kometa": ogon przechodzi w jasną głowę z poświatą, bez iskier. Kolor zmienia się przez --c. */
+.comet-track { border-radius: 99px; background: var(--tonal); }
+.comet { --c: var(--accent); height: 100%; border-radius: 99px; position: relative;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--c) 30%, transparent), var(--c) 70%, color-mix(in srgb, var(--c) 30%, #fff));
+  box-shadow: 0 0 10px color-mix(in srgb, var(--c) 65%, transparent); transition: width .6s var(--ease, ease-out); }
+.comet::after { content: ''; position: absolute; right: -7px; top: 50%; width: 18px; height: 18px; margin-top: -9px; border-radius: 50%; pointer-events: none;
+  background: radial-gradient(circle, #fff 0 18%, color-mix(in srgb, var(--c) 70%, transparent) 38%, transparent 70%); }
+.comet.pd-done { --c: var(--ok, #2e9d5b); }
+.comet.pd-halted { --c: var(--warn); }
 .pd-card.pd-halt { border-color: var(--warn); box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 55%, transparent), var(--elev-2, 0 10px 30px rgba(0,0,0,.3)); }
 .pd-card.pd-halt .pd-count b, .pd-card.pd-halt .pd-pct { color: var(--warn); }
-.pd-indet { animation: pd-slide 1.3s ease-in-out infinite alternate; transition: none; }
+.comet.pd-indet { animation: pd-slide 1.3s ease-in-out infinite alternate; transition: none; }
 .pd-main { display: flex; align-items: baseline; gap: 10px; margin-top: 12px; }
 .pd-pct { font: 700 34px/1 system-ui; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
 .pd-pct small { font-size: 16px; margin-left: 2px; color: var(--muted); }
@@ -210,10 +213,9 @@ details.sec > .sec-body { padding:0 14px 14px; }
 .pd-stop { margin-top: 10px; }
 .pd-pulse { transform-box: fill-box; transform-origin: center; animation: pd-ping 1.6s ease-out infinite; }
 @keyframes pd-in { from { opacity: 0; transform: translateY(14px) scale(.98); } to { opacity: 1; transform: none; } }
-@keyframes pd-shine { to { transform: translateX(100%); } }
 @keyframes pd-slide { from { margin-left: 0; } to { margin-left: 62%; } }
 @keyframes pd-ping { 0% { transform: scale(.6); opacity: .5; } 100% { transform: scale(2); opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .pd-fill::after, .pd-indet, .pd-pulse, .pd-card { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .pd-indet, .pd-pulse, .pd-card { animation: none; } }
 
 /* Przyciski zatwierdzania twarzy w widoku osoby (zielony: to ta osoba, czerwony: to nie ta osoba) */
 .fc-btn { width: 30px; height: 24px; min-height: 0; min-width: 0; padding: 0; border-radius: var(--r-md, 10px); display: grid; place-items: center; background: var(--tonal); border: 1px solid var(--line); cursor: pointer; transition: background .15s, border-color .15s, transform .15s; }

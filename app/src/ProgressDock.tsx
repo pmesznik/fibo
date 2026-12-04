@@ -130,8 +130,8 @@ function Card({ job, min, compact, onMin, onStop, onResume }: { job: Job; min: b
         <button className="ico pd-btn" aria-label={min ? 'Rozwiń okno postępu' : 'Zwiń okno postępu'} title={min ? 'Rozwiń' : 'Zwiń'} onClick={onMin}>{min ? '▴' : '▾'}</button>
       </div>
 
-      <div className="pd-bar" aria-hidden>
-        <div className={`pd-fill${indeterminate && !job.finished && !job.stopping ? ' pd-indet' : ''}${halted || job.stopping ? ' pd-halted' : job.finished ? ' pd-done' : ''}`} style={{ width: indeterminate && !job.finished && !job.stopping ? '38%' : `${job.finished && !job.error && !halted ? 100 : pct}%` }} />
+      <div className="pd-bar comet-track" aria-hidden>
+        <div className={`comet${indeterminate && !job.finished && !job.stopping ? ' pd-indet' : ''}${halted || job.stopping ? ' pd-halted' : job.finished ? ' pd-done' : ''}`} style={{ width: indeterminate && !job.finished && !job.stopping ? '38%' : `${job.finished && !job.error && !halted ? 100 : pct}%` }} />
       </div>
 
       {!min && (
