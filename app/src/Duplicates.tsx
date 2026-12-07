@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { pl } from './pl'
 import { listen } from '@tauri-apps/api/event'
 import { Copy, Trash2, X, ScanSearch, Crown, FolderOpen, Lock, ChevronRight, ChevronDown, Shuffle, Check } from './FiboIcons'
-import { findDuplicates, revealInExplorer, setFolderLocked, trashDuplicates, type DupGroup, type DupTrashReport, type Photo } from './api'
+import { findDuplicates, moveDuplicates, pickFolder, revealInExplorer, setFolderLocked, trashDuplicates, type DupGroup, type DupMoveReport, type DupTrashReport, type Photo } from './api'
 import { Thumb } from './Thumb'
 import { Chip } from './ui'
 import { chooseKeeper, copyRelations, dirOf, dupTree, isInside, markOne, marksForCopy, mergeMarks, planMarks, relationKey, unmark, type CopyRelation } from './dupTree'
@@ -52,6 +52,11 @@ export function Duplicates({ all, locked, onLockedChanged, suspended, onOpen, on
   const [similarOk, setSimilarOk] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [report, setReport] = useState<DupTrashReport | null>(null)
+  /** Co zrobić ze zbędnymi kopiami: Kosz albo przeniesienie na inny dysk (kopia sprawdzana sumą SHA-256, potem usunięcie oryginału). */
+  const [mode, setMode] = useState<'trash' | 'move'>('move')
+  const [dest, setDest] = useState('')
+  const [downloadOk, setDownloadOk] = useState(false)
+  const [moveReport, setMoveReport] = useState<DupMoveReport | null>(null)
 
   const byId = useMemo(() => new Map(all.map((p) => [p.id, p])), [all])
   const members = (g: DupGroup) => g.ids.map((i) => byId.get(i)).filter((p): p is Photo => !!p)
@@ -155,6 +160,28 @@ export function Duplicates({ all, locked, onLockedChanged, suspended, onOpen, on
     } finally { setDeleting(false) }
   }
 
+  const doMove = async () => {
+    setDeleting(true)
+    try {
+      const send = similarOk ? markedList : markedList.filter((id) => !isSimilar(id))
+      const items = send.map((id) => ({ id, keep: marks.get(id)! }))
+      const r = await moveDuplicates(items, dest, similarOk, downloadOk, markedList.length >= 20 ? word.trim() : undefined)
+      setMoveReport(r)
+      const skippedPaths = new Set(r.skipped.map((s) => s.path))
+      const gone = new Set(send.filter((id) => !skippedPaths.has(byId.get(id)?.path ?? '')))
+      onTrashed([...gone])
+      setGroups((gs) => (gs ?? []).map((g) => ({ ...g, ids: g.ids.filter((i) => !gone.has(i)) })).filter((g) => g.ids.length > 1))
+      setMarks((m) => { const n = new Map(m); for (const id of send) n.delete(id); return n })
+      setWord(''); setSimilarOk(false)
+      say(`Przeniesiono na inny dysk: ${fmt(r.moved)}${r.skipped.length ? `, pominięto ${fmt(r.skipped.length)}` : ''}`, r.skipped.length ? undefined : 'ok')
+    } catch (e) {
+      say(`Nie udało się przenieść na inny dysk: ${e}`, 'err')
+    } finally { setDeleting(false) }
+  }
+
+  const chooseDest = async () => { const d = await pickFolder('Wskaż folder na innym dysku, dokąd przenieść duplikaty'); if (d) setDest(d) }
+
+  const shownReport = (moveReport ?? report ?? { skipped: [], log: '' }) as { skipped: { path: string; reason: string }[]; log: string }
   const lvl = LEVELS.find((l) => l.id === level)!
   const shown = useMemo(() => live.filter((g) => !focus || g.ids.some((i) => { const p = byId.get(i); return p && isInside(dirOf(p.path), focus) })), [live, focus, byId])
   const pct = progress && progress[1] > 0 ? Math.min(100, Math.floor((progress[0] / progress[1]) * 100)) : 0
@@ -336,10 +363,10 @@ export function Duplicates({ all, locked, onLockedChanged, suspended, onOpen, on
       {marks.size > 0 && (
         <div className="glass" style={{ position: 'fixed', zIndex: 30, left: '50%', transform: 'translateX(-50%)', bottom: 'calc(92px + var(--sab))', width: 'min(94vw, 560px)', borderRadius: 'var(--r-lg)', padding: 12, display: 'flex', alignItems: 'center', gap: 10 }}>
           <div style={{ flex: 1, minWidth: 0, paddingLeft: 6, fontSize: 14 }}>
-            <b>{fmt(markedList.length)}</b> do Kosza<div style={{ color: 'var(--muted)', fontSize: 12 }}>{fmtBytes(markedBytes)} do odzyskania, z {fmt(byFolder.length)} {pl(byFolder.length, 'folderu', 'folderów', 'folderów')}</div>
+            <b>{fmt(markedList.length)}</b> zbędnych kopii<div style={{ color: 'var(--muted)', fontSize: 12 }}>{fmtBytes(markedBytes)} do odzyskania, z {fmt(byFolder.length)} {pl(byFolder.length, 'folderu', 'folderów', 'folderów')}</div>
           </div>
-          <button className="danger" style={{ minHeight: 46 }} disabled={deleting} onClick={() => { setReport(null); setConfirm(true) }}>
-            <span className="inline-flex items-center gap-2"><Trash2 size={17} /> Przenieś do Kosza…</span>
+          <button className="danger" style={{ minHeight: 46 }} disabled={deleting} onClick={() => { setReport(null); setMoveReport(null); setConfirm(true) }}>
+            <span className="inline-flex items-center gap-2"><Trash2 size={17} /> Usuń z miejsca…</span>
           </button>
         </div>
       )}
@@ -348,13 +375,33 @@ export function Duplicates({ all, locked, onLockedChanged, suspended, onOpen, on
         <>
           <div className="fixed inset-0 z-[1700]" style={{ background: 'rgba(0,0,0,.45)' }} onClick={() => !deleting && setConfirm(false)} />
           <div className="glass fixed left-1/2 top-1/2 z-[1800] flex max-h-[88vh] w-[min(94vw,520px)] -translate-x-1/2 -translate-y-1/2 flex-col p-5" style={{ borderRadius: 'var(--r-lg)' }} role="alertdialog" aria-label="Potwierdzenie usunięcia duplikatów">
-            {!report ? (
+            {!report && !moveReport ? (
               <>
-                <h2 style={{ margin: 0, font: '700 20px/1.2 system-ui' }}>Przenieść {fmt(markedList.length)} {pl(markedList.length, 'kopię', 'kopie', 'kopii')} do Kosza?</h2>
-                <p style={{ color: 'var(--muted)', margin: '6px 0 10px', fontSize: 13.5 }}>
-                  {fmtBytes(markedBytes)}. Pliki trafią do Kosza Windows, skąd można je przywrócić. Przed usunięciem każdy plik zostanie jeszcze raz porównany z kopią,
-                  która zostaje; jeśli tej kopii nie ma albo zawartość się różni, plik zostanie pominięty. Lista trafi do dziennika.
-                </p>
+                <h2 style={{ margin: 0, font: '700 20px/1.2 system-ui' }}>Co zrobić z {fmt(markedList.length)} {pl(markedList.length, 'kopią', 'kopiami', 'kopiami')}?</h2>
+                <div className="chips" style={{ margin: '8px 0' }}>
+                  <Chip on={mode === 'move'} onClick={() => setMode('move')}>Przenieś na inny dysk</Chip>
+                  <Chip on={mode === 'trash'} onClick={() => setMode('trash')}>Do Kosza</Chip>
+                </div>
+                {mode === 'move' ? (
+                  <>
+                    <p style={{ color: 'var(--muted)', margin: '0 0 10px', fontSize: 13.5 }}>
+                      {fmtBytes(markedBytes)}. Każdy plik jest kopiowany do wskazanego folderu (z zachowaniem układu folderów), kopia jest sprawdzana sumą SHA-256
+                      odczytaną z dysku docelowego i dopiero potem znika oryginał. Nic nie jest nadpisywane, a nieudane pliki zostają na miejscu. Wpisy trafiają do dziennika.
+                      Dyski w chmurze (pCloud, Dropbox, OneDrive, Dysk Google) wysyłają pliki w tle, więc poczekaj na koniec synchronizacji, zanim je odłączysz.
+                    </p>
+                    <button className="wide" disabled={deleting} onClick={chooseDest}><span className="inline-flex items-center gap-2"><FolderOpen size={16} /> {dest ? 'Zmień folder docelowy' : 'Wybierz folder na innym dysku'}</span></button>
+                    {dest && <p style={{ margin: '6px 0 10px', fontSize: 13, wordBreak: 'break-all' }}>Cel: <b>{dest}</b></p>}
+                    <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 13, margin: '0 0 10px' }}>
+                      <input type="checkbox" checked={downloadOk} onChange={(e) => setDownloadOk(e.target.checked)} style={{ width: 20, height: 20, flex: 'none' }} />
+                      Pozwól pobrać pliki, które są tylko w chmurze (inaczej zostaną pominięte; pobranie zajmuje czas i miejsce na dysku).
+                    </label>
+                  </>
+                ) : (
+                  <p style={{ color: 'var(--muted)', margin: '0 0 10px', fontSize: 13.5 }}>
+                    {fmtBytes(markedBytes)}. Pliki trafią do Kosza Windows, skąd można je przywrócić (na dyskach sieciowych i w chmurze Kosza może nie być, wtedy usunięcie jest trwałe). Przed usunięciem każdy plik zostanie jeszcze raz porównany z kopią,
+                    która zostaje; jeśli tej kopii nie ma albo zawartość się różni, plik zostanie pominięty. Lista trafi do dziennika.
+                  </p>
+                )}
                 <div style={{ overflowY: 'auto', maxHeight: 180, fontSize: 13, border: '1px solid var(--glass-line)', borderRadius: 10, padding: '6px 10px', marginBottom: 10 }}>
                   {byFolder.slice(0, 12).map(([dir, n]) => <div key={dir} style={{ display: 'flex', gap: 8, padding: '2px 0' }}><b style={{ minWidth: 44, textAlign: 'right' }}>{fmt(n)}</b><span style={{ wordBreak: 'break-all' }}>{dir}</span></div>)}
                   {byFolder.length > 12 && <div style={{ color: 'var(--muted)' }}>i {fmt(byFolder.length - 12)} innych folderów</div>}
@@ -371,22 +418,25 @@ export function Duplicates({ all, locked, onLockedChanged, suspended, onOpen, on
                     <input id="dup-word" type="text" value={word} autoComplete="off" onChange={(e) => setWord(e.target.value)} />
                   </>
                 )}
-                <button className="danger wide" style={{ marginTop: 10 }} disabled={deleting || (markedList.length >= 20 && word.trim() !== 'USUŃ') || (!similarOk && markedList.length === markedSimilar)} onClick={doTrash}>
-                  {deleting ? 'Sprawdzam i przenoszę…' : markedSimilar > 0 && !similarOk ? `Przenieś tylko identyczne (${fmt(markedList.length - markedSimilar)})` : 'Przenieś do Kosza'}
+                <button className="danger wide" style={{ marginTop: 10 }} disabled={deleting || (mode === 'move' && !dest) || (markedList.length >= 20 && word.trim() !== 'USUŃ') || (!similarOk && markedList.length === markedSimilar)} onClick={mode === 'move' ? doMove : doTrash}>
+                  {deleting ? (mode === 'move' ? 'Kopiuję i sprawdzam…' : 'Sprawdzam i przenoszę…') : markedSimilar > 0 && !similarOk ? `Przenieś tylko identyczne (${fmt(markedList.length - markedSimilar)})` : mode === 'move' ? 'Przenieś na inny dysk' : 'Przenieś do Kosza'}
                 </button>
                 <button className="wide" disabled={deleting} onClick={() => setConfirm(false)}>Anuluj</button>
               </>
             ) : (
               <>
                 <h2 style={{ margin: 0, font: '700 20px/1.2 system-ui' }}>Gotowe</h2>
-                <p style={{ margin: '6px 0 10px', fontSize: 14 }}>Przeniesiono do Kosza: <b>{fmt(report.trashed)}</b>.{report.skipped.length > 0 && <> Pominięto <b>{fmt(report.skipped.length)}</b>, bo nie przeszły sprawdzenia:</>}</p>
-                {report.skipped.length > 0 && (
+                <p style={{ margin: '6px 0 10px', fontSize: 14 }}>
+                  {moveReport ? <>Przeniesiono na inny dysk: <b>{fmt(moveReport.moved)}</b> ({fmtBytes(moveReport.bytes)}).</> : <>Przeniesiono do Kosza: <b>{fmt(report!.trashed)}</b>.</>}
+                  {shownReport.skipped.length > 0 && <> Pominięto <b>{fmt(shownReport.skipped.length)}</b>, bo nie przeszły sprawdzenia:</>}
+                </p>
+                {shownReport.skipped.length > 0 && (
                   <div style={{ overflowY: 'auto', maxHeight: 220, fontSize: 12.5, border: '1px solid var(--glass-line)', borderRadius: 10, padding: '6px 10px', marginBottom: 10 }}>
-                    {report.skipped.slice(0, 200).map((s) => <div key={s.path} style={{ padding: '3px 0', wordBreak: 'break-all' }}>{s.path}<div style={{ color: 'var(--muted)' }}>{s.reason}</div></div>)}
+                    {shownReport.skipped.slice(0, 200).map((s) => <div key={s.path} style={{ padding: '3px 0', wordBreak: 'break-all' }}>{s.path}<div style={{ color: 'var(--muted)' }}>{s.reason}</div></div>)}
                   </div>
                 )}
-                {report.log && <p style={{ margin: '0 0 10px', color: 'var(--muted)', fontSize: 12.5, wordBreak: 'break-all' }}>Dziennik usunięć: {report.log}</p>}
-                <button className="primary wide" onClick={() => { setConfirm(false); setReport(null) }}>Zamknij</button>
+                {shownReport.log && <p style={{ margin: '0 0 10px', color: 'var(--muted)', fontSize: 12.5, wordBreak: 'break-all' }}>Dziennik: {shownReport.log}</p>}
+                <button className="primary wide" onClick={() => { setConfirm(false); setReport(null); setMoveReport(null) }}>Zamknij</button>
               </>
             )}
           </div>

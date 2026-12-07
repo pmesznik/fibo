@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { CalendarDays, Search, Check, Copy, Download, Images, Pause, RefreshCw, RotateCw, Save, Users, Wand2, X } from './FiboIcons'
 import { clipStart, clipStop, ocrStart, ocrStop, facesStart, facesStop, inTauri, type FacesProgress } from './api'
 
-type Kind = 'scan' | 'faces' | 'dups' | 'backup' | 'colors' | 'rotate' | 'export' | 'gallery' | 'pdf' | 'gif' | 'import' | 'check' | 'refresh' | 'sidecar' | 'paste' | 'calendar' | 'clip' | 'raw' | 'organize' | 'quality' | 'ocr' | 'merge' | 'film'
+type Kind = 'scan' | 'faces' | 'dups' | 'dupmove' | 'backup' | 'colors' | 'rotate' | 'export' | 'gallery' | 'pdf' | 'gif' | 'import' | 'check' | 'refresh' | 'sidecar' | 'paste' | 'calendar' | 'clip' | 'raw' | 'organize' | 'quality' | 'ocr' | 'merge' | 'film'
 type Job = {
   kind: Kind
   done: number
@@ -34,6 +34,7 @@ const META: Record<Kind, { title: string; unit: [string, string, string]; Icon: 
   scan: { title: 'Dodawanie zdjęć do biblioteki', unit: PHOTOS, Icon: Images },
   faces: { title: 'Rozpoznawanie twarzy', unit: PHOTOS, Icon: Users },
   dups: { title: 'Szukanie duplikatów', unit: PHOTOS, Icon: Copy },
+  dupmove: { title: 'Przenoszenie duplikatów na inny dysk', unit: PHOTOS, Icon: Save },
   backup: { title: 'Kopia zdjęć na dysk', unit: PHOTOS, Icon: Save },
   colors: { title: 'Liczenie kolorów zdjęć', unit: PHOTOS, Icon: Images },
   rotate: { title: 'Obracanie zdjęć', unit: PHOTOS, Icon: RotateCw },

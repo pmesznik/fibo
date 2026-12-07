@@ -73,7 +73,7 @@ pub fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
 }
 
 /// Data i godzina (UTC) do dziennika, bez dodatkowych bibliotek.
-fn stamp() -> String {
+pub fn stamp() -> String {
     let s = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (days, rem) = (s.div_euclid(86_400), s.rem_euclid(86_400));
     // Algorytm „civil from days” (H. Hinnant).
@@ -89,27 +89,27 @@ fn stamp() -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// Sprawdza pary i przenosi do Kosza tylko te, które przeszły sprawdzenie. `allow_similar`: zgoda na usunięcie zdjęć tylko podobnych
-/// (nie identycznych), np. zmniejszonych kopii; wtedy kopia, która zostaje, nadal musi istnieć.
-pub fn trash_duplicates_core(
-    state: &AppState,
-    items: &[DupDelete],
-    allow_similar: bool,
-    confirm: Option<String>,
-    del: &dyn Fn(&str) -> Result<(), String>,
-    log: Option<&Path>,
-) -> Result<DupTrashReport, String> {
+/// Para, która przeszła sprawdzenie: zdjęcie do usunięcia z miejsca, kopia, która zostaje, i informacja, czy pliku już nie ma na dysku.
+pub struct Checked {
+    pub id: i64,
+    pub path: String,
+    pub keep_path: String,
+    pub missing: bool,
+}
+
+/// Sprawdza każdą parę „usuń `id`, zostaje `keep`” od nowa na dysku (wspólne dla Kosza i przenoszenia na inny dysk). Pary, które nie przeszły,
+/// trafiają do `skipped` z opisem powodu. `allow_similar`: zgoda na zdjęcia tylko podobne (nie identyczne).
+pub fn check_pairs(state: &AppState, items: &[DupDelete], allow_similar: bool) -> Result<(Vec<Checked>, Vec<DupSkip>), String> {
     let doomed: HashSet<i64> = items.iter().map(|i| i.id).collect();
     let mut seen = HashSet::new();
     let mut ok = Vec::new();
-    let mut lines = Vec::new();
-    let mut report = DupTrashReport::default();
+    let mut skipped = Vec::new();
     for it in items {
         if !seen.insert(it.id) {
             continue;
         }
         let (path, _, _) = crate::photo_path(state, it.id)?;
-        let mut skip = |r: String| report.skipped.push(DupSkip { path: path.clone(), reason: r });
+        let mut skip = |r: String| skipped.push(DupSkip { path: path.clone(), reason: r });
         if it.keep == it.id || doomed.contains(&it.keep) {
             skip("kopia, która miała zostać, też była na liście do usunięcia".into());
             continue;
@@ -125,8 +125,7 @@ pub fn trash_duplicates_core(
         }
         if !a.exists() {
             // Pliku już nie ma na dysku: zdjęcie zniknie tylko z biblioteki.
-            ok.push(it.id);
-            lines.push(format!("{}\tbrak pliku, usunięto z biblioteki\t{path}\tzostaje: {keep_path}", stamp()));
+            ok.push(Checked { id: it.id, path: path.clone(), keep_path, missing: true });
             continue;
         }
         if let (Ok(x), Ok(y)) = (fs::canonicalize(a), fs::canonicalize(b)) {
@@ -147,12 +146,34 @@ pub fn trash_duplicates_core(
                 continue;
             }
         }
-        ok.push(it.id);
-        lines.push(format!("{}\tdo Kosza\t{path}\tzostaje: {keep_path}", stamp()));
+        ok.push(Checked { id: it.id, path: path.clone(), keep_path, missing: false });
     }
-    if ok.is_empty() {
+    Ok((ok, skipped))
+}
+
+/// Sprawdza pary i przenosi do Kosza tylko te, które przeszły sprawdzenie. `allow_similar`: zgoda na usunięcie zdjęć tylko podobnych
+/// (nie identycznych), np. zmniejszonych kopii; wtedy kopia, która zostaje, nadal musi istnieć.
+pub fn trash_duplicates_core(
+    state: &AppState,
+    items: &[DupDelete],
+    allow_similar: bool,
+    confirm: Option<String>,
+    del: &dyn Fn(&str) -> Result<(), String>,
+    log: Option<&Path>,
+) -> Result<DupTrashReport, String> {
+    let (checked, skipped) = check_pairs(state, items, allow_similar)?;
+    let mut report = DupTrashReport { skipped, ..Default::default() };
+    if checked.is_empty() {
         return Ok(report);
     }
+    let lines: Vec<String> = checked
+        .iter()
+        .map(|c| {
+            let what = if c.missing { "brak pliku, usunięto z biblioteki" } else { "do Kosza" };
+            format!("{}\t{what}\t{}\tzostaje: {}", stamp(), c.path, c.keep_path)
+        })
+        .collect();
+    let ok: Vec<i64> = checked.iter().map(|c| c.id).collect();
     // Dziennik zapisujemy przed usuwaniem, żeby został ślad nawet przy błędzie w połowie.
     if let Some(log) = log {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log) {

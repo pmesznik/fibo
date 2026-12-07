@@ -34,6 +34,8 @@ jxl-oxide = { version = "0.12.6", features = ["image"] }
 psd = "0.3.5"
 heic-decoder = "0.1.1"
 rawler = "0.8.0"
+# Wolne miejsce na dysku docelowym (bez własnego unsafe w programie).
+fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
 
 # Dekodowanie obrazów w trybie dev jest bez optymalizacji bardzo wolne.
 [profile.dev.package."*"]
