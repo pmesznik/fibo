@@ -258,8 +258,32 @@ fn is_inside(child: &Path, parent: &Path) -> bool {
     c.starts_with(&p)
 }
 
+/// Ścieżka w postaci porównywalnej: istniejąca część jest kanonizowana (na Windows także rozwija skróty 8.3 i dodaje prefiks \\?\),
+/// a część, która jeszcze nie istnieje (np. nowy folder docelowy), jest doklejana do kanonicznego najbliższego istniejącego rodzica.
+/// Bez tego folder docelowy wewnątrz źródła nie byłby rozpoznany. Na Windows porównanie ignoruje wielkość liter.
 fn norm(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    let mut base = loop {
+        if let Ok(c) = fs::canonicalize(&cur) {
+            break c;
+        }
+        match (cur.file_name().map(|n| n.to_owned()), cur.parent().map(|x| x.to_path_buf())) {
+            (Some(n), Some(par)) => {
+                tail.push(n);
+                cur = par;
+            }
+            _ => break p.to_path_buf(),
+        }
+    };
+    for t in tail.into_iter().rev() {
+        base.push(t);
+    }
+    if cfg!(windows) {
+        PathBuf::from(base.to_string_lossy().to_lowercase())
+    } else {
+        base
+    }
 }
 
 /// Korzeń dysku lub udziału (np. „D:\” albo „\\NAS\Foto\”), na którym leży ścieżka.
