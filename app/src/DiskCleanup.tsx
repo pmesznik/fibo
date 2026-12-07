@@ -28,7 +28,6 @@ const dur = (s: number) => { s = Math.max(0, Math.round(s)); const h = Math.floo
 const leafOf = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p
 const rootOf = (p: string) => /^[A-Za-z]:/.test(p) ? p.slice(0, 2).toUpperCase() + '\\' : (p.match(/^\\\\[^\\]+\\[^\\]+/)?.[0] ?? '') + '\\'
 const kindLabel = (k: DriveInfo['kind']) => k === 'network' ? 'sieć lokalna' : k === 'removable' ? 'zewnętrzny' : 'lokalny'
-const sameRoot = (a: string, b: string) => rootOf(a).toLowerCase() === rootOf(b).toLowerCase()
 /** Którą kopię zostawić domyślnie: chroniona, potem ta, której ścieżka nie wygląda na kopię, potem najkrótsza. */
 const COPYISH = /kopia|copy|backup|import|pobrane|download|pulpit|desktop|\(\d+\)|stary|old|tmp|temp/i
 const pickKeeper = (members: string[], isLocked: (p: string) => boolean) =>
@@ -157,6 +156,8 @@ export function DiskCleanup({ locked, say, onChanged }: {
   const srcRoot = rootOf(selected[0]?.path ?? picked[0] ?? '')
   const srcLabel = picked.join(', ')
   const srcDrive = drive(srcRoot)
+  const srcRoots = useMemo(() => [...new Set(selected.map((c) => rootOf(c.path).toLowerCase()))], [selected])
+  const isSrcRoot = (root: string) => srcRoots.includes(root.toLowerCase())
   const noBin = selected.some((c) => { const d = drive(rootOf(c.path)); return !!d && d.kind !== 'fixed' })
   const destDrive = drive(destRoot)
 
@@ -185,8 +186,16 @@ export function DiskCleanup({ locked, say, onChanged }: {
   const ops = (): DiskOp[] => selected.map((c) => ({ source: c.path, keeper: keeperOf(c.g), action }))
   const options = (dryRun: boolean): DiskOptions => ({ destDir: action === 'move' ? destDir : null, afterMove: after, dryRun, confirm: word || null })
 
+  const chooseDestFolder = async () => {
+    const d = await pickFolder('Wybierz lub utwórz folder docelowy')
+    if (d) { setDestDir(d); setDestRoot(rootOf(d)) }
+  }
   const goPlan = () => {
-    if (!destRoot) { const d = [...driveList].filter((x) => !sameRoot(x.root, srcRoot)).sort((x, y) => y.free - x.free)[0]; if (d) { setDestRoot(d.root); setDestDir(`${d.root}FIBO_Duplikaty`) } }
+    if (!destRoot) {
+      const byFree = [...driveList].sort((x, y) => y.free - x.free)
+      const d = byFree.find((x) => !isSrcRoot(x.root)) ?? byFree[0]
+      if (d) { setDestRoot(d.root); setDestDir(`${d.root}FIBO_Duplikaty`) }
+    }
     setDry({ busy: false, report: null }); setStep(4)
   }
   useEffect(() => {
@@ -309,7 +318,7 @@ export function DiskCleanup({ locked, say, onChanged }: {
           <button className={action === 'delete' ? 'on dl' : ''} onClick={() => setAction('delete')} disabled={selected.some((c) => c.g.near)}><X size={15} /> Usuń trwale</button>
         </div>
         {action === 'trash' && noBin && <span style={{ color: 'var(--err)', fontSize: 13 }}>Któryś z zaznaczonych dysków nie ma Kosza Windows, więc skasowałoby to pliki od razu. Wybierz „Przenieś”.</span>}
-        <button className="hook" disabled={selected.length === 0 || (action === 'trash' && noBin) || (action === 'move' && driveList.filter((d) => !sameRoot(d.root, srcRoot)).length === 0)} onClick={goPlan}>Dalej: plan i kontrola</button>
+        <button className="hook" disabled={selected.length === 0 || (action === 'trash' && noBin) || (action === 'move' && driveList.length === 0)} onClick={goPlan}>Dalej: plan i kontrola</button>
       </div></div>
     </>
   )
@@ -324,9 +333,12 @@ export function DiskCleanup({ locked, say, onChanged }: {
             <div className="opts">
               <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Dysk docelowy</label>
                 <select aria-label="Dysk docelowy" value={destRoot ?? ''} onChange={(e) => { setDestRoot(e.target.value); setDestDir(`${e.target.value}FIBO_Duplikaty`) }} style={{ width: '100%', minHeight: 44, borderRadius: 14 }}>
-                  {driveList.filter((d) => !sameRoot(d.root, srcRoot)).map((d) => <option key={d.root} value={d.root}>{d.root} ({kindLabel(d.kind)}){d.total ? `, wolne ${fmtB(d.free)}` : ''}</option>)}
+                  {destRoot && !drive(destRoot) && <option value={destRoot}>{destRoot} (wybrany folder)</option>}
+                  {driveList.map((d) => <option key={d.root} value={d.root}>{d.root} ({kindLabel(d.kind)}){isSrcRoot(d.root) ? ', zawiera duplikaty' : ''}{d.total ? `, wolne ${fmtB(d.free)}` : ''}</option>)}
                 </select></div>
-              <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Folder docelowy</label><input className="dir" aria-label="Folder docelowy" type="text" value={destDir} onChange={(e) => setDestDir(e.target.value)} /></div>
+              <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Folder docelowy</label><div style={{ display: 'flex', gap: 8 }}><input className="dir" aria-label="Folder docelowy" type="text" value={destDir} onChange={(e) => { setDestDir(e.target.value); if (/^([A-Za-z]:|\\\\)/.test(e.target.value)) setDestRoot(rootOf(e.target.value)) }} style={{ flex: 1 }} />
+                  <button type="button" onClick={chooseDestFolder}>Wybierz folder…</button></div>
+                <p className="muted" style={{ fontSize: 12, margin: '6px 0 0' }}>W oknie wyboru użyj „Utwórz nowy folder”, albo wpisz nową nazwę w polu. Brakujące foldery zostaną utworzone.</p></div>
             </div>
             {sp && <div className={`verdict ${sp.level}`} style={{ marginTop: 12 }}><span style={{ fontSize: 26 }}>{sp.level === 'ok' ? '✓' : sp.level === 'warn' ? '!' : '✗'}</span>
               <div style={{ flex: 1 }}><b>{sp.level === 'ok' ? 'Miejsca wystarczy.' : sp.level === 'warn' ? 'Zmieści się, ale zapas jest mały.' : 'Nie ma wystarczająco miejsca.'}</b><div className="muted">Potrzeba {fmtB(sp.need)} · wolne {fmtB(sp.free)} · rezerwa {fmtB(sp.margin)}</div></div>
