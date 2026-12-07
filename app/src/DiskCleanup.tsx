@@ -1,3 +1,4 @@
+import { ScanPulse } from './ScanPulse'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { Check, FolderOpen, Lock, Pause, RefreshCw, ScanSearch, Trash2, X } from './FiboIcons'
@@ -271,7 +272,8 @@ export function DiskCleanup({ locked, say, onChanged }: {
               <div className={`stage ${!walking || found ? 'done' : 'act'}`}><span className="si">{!walking || found ? '✓' : 1}</span><div><b>Przeglądanie katalogów</b><br /><small>Nazwy i rozmiary plików, bez czytania ich zawartości</small></div></div>
               <div className={`stage ${found ? 'done' : !walking ? 'act' : ''}`}><span className="si">{found ? '✓' : 2}</span><div><b>Potwierdzanie sumami SHA-256</b><br /><small>Tylko katalogi, które wyglądają na kopie: czytamy ich pliki</small>{!walking && !found && <div className="comet-track" style={{ height: 8, margin: '8px 8px 0 0' }}><div className="comet" style={{ width: `${p}%` }} /></div>}</div></div>
             </div>
-            {scanEv?.current && !found && <p className="muted mono" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{scanEv.current}</p>}
+            {!found && <ScanPulse ev={scanEv} running />}
+            {scanEv?.current && !found && <p key={scanEv.current} className="muted mono scan-path" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{scanEv.current}</p>}
             {found && <><b>Gotowe: {groups.length} grup zduplikowanych katalogów.</b><div className="muted">Do odzyskania do {fmtB(reclaim)}, jeśli zostanie po jednej kopii.</div>
               <button className="primary" style={{ marginTop: 12, width: 'auto' }} onClick={() => setStep(3)}>Zobacz duplikaty</button></>}
           </div>
