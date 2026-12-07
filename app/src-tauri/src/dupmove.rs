@@ -135,21 +135,9 @@ pub fn copy_verified_hook(src: &Path, dst: &Path, after_write: &dyn Fn(&Path)) -
     r
 }
 
-/// Wolne miejsce na dysku, na którym leży `p` (None: nie wiadomo, np. dysk wirtualny nie podaje).
-#[cfg(windows)]
+/// Wolne miejsce na dysku, na którym leży `p` (None: nie wiadomo, np. dysk wirtualny nie podaje). Dysk wirtualny chmury może podawać limit konta.
 pub fn free_space(p: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
-    w.push(0);
-    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-    // SAFETY: wskaźniki wskazują na lokalne zmienne, a `w` jest zakończone zerem.
-    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
-    (ok != 0 && total > 0).then_some(avail)
-}
-#[cfg(not(windows))]
-pub fn free_space(_p: &Path) -> Option<u64> {
-    None
+    fs4::available_space(p).ok()
 }
 
 /// Czy plik jest tylko w chmurze (OneDrive, Dropbox, Dysk Google, pCloud jako „pliki na żądanie”): jego odczyt pobrałby go z internetu.
