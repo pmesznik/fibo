@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { Check, FolderOpen, Lock, Pause, RefreshCw, ScanSearch, Trash2, X } from './FiboIcons'
 import {
-  diskopsControl, diskopsDrives, diskopsPlan, diskopsStart, findDuplicates, type DiskAction, type DiskEvent, type DiskOp, type DiskOptions, type DiskPlan, type DiskReport,
-  type DriveInfo, type Photo,
+  diskopsControl, diskopsDrives, diskopsPlan, diskopsScan, diskopsScanCancel, diskopsStart, pickFolder, type ScanEvent, type ScanGroup, type DiskAction, type DiskEvent, type DiskOp, type DiskOptions, type DiskPlan, type DiskReport,
+  type DriveInfo,
 } from './api'
-import { copyRelations, dirOf, isInside, type CopyRelation } from './dupTree'
+import { dirOf, isInside } from './dupTree'
 
 /**
  * Porządki na dysku: duplikaty całych katalogów, które można przenieść na inny dysk (główna funkcja), do Kosza albo usunąć trwale.
@@ -29,6 +29,10 @@ const leafOf = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p
 const rootOf = (p: string) => /^[A-Za-z]:/.test(p) ? p.slice(0, 2).toUpperCase() + '\\' : (p.match(/^\\\\[^\\]+\\[^\\]+/)?.[0] ?? '') + '\\'
 const kindLabel = (k: DriveInfo['kind']) => k === 'network' ? 'sieć lokalna' : k === 'removable' ? 'zewnętrzny' : 'lokalny'
 const sameRoot = (a: string, b: string) => rootOf(a).toLowerCase() === rootOf(b).toLowerCase()
+/** Którą kopię zostawić domyślnie: chroniona, potem ta, której ścieżka nie wygląda na kopię, potem najkrótsza. */
+const COPYISH = /kopia|copy|backup|import|pobrane|download|pulpit|desktop|\(\d+\)|stary|old|tmp|temp/i
+const pickKeeper = (members: string[], isLocked: (p: string) => boolean) =>
+  [...members].sort((a, b) => Number(isLocked(b)) - Number(isLocked(a)) || Number(COPYISH.test(a)) - Number(COPYISH.test(b)) || a.length - b.length)[0]
 
 /** Mały wykres obszarowy z historii wartości (np. wolne miejsce w czasie). */
 function Area({ data, color = '#6d5bf0', label }: { data: number[]; color?: string; label: string }) {
@@ -55,8 +59,7 @@ function Donut({ parts, label }: { parts: { v: number; c: string }[]; label: str
   )
 }
 
-export function DiskCleanup({ all, locked, say, onChanged }: {
-  all: Photo[]
+export function DiskCleanup({ locked, say, onChanged }: {
   locked: string[]
   say: (text: string, kind?: 'ok' | 'err') => void
   /** Wywoływane po zmianach na dysku, żeby biblioteka odświeżyła listę zdjęć. */
@@ -64,9 +67,9 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
 }) {
   const [step, setStep] = useState<Step>(1)
   const [drives, setDrives] = useState<DriveInfo[]>([])
-  const [src, setSrc] = useState<string | null>(null)
-  const [scan, setScan] = useState<{ done: number; total: number } | null>(null)
-  const [rels, setRels] = useState<CopyRelation[] | null>(null)
+  const [picked, setPicked] = useState<string[]>([])
+  const [found, setFound] = useState<ScanGroup[] | null>(null)
+  const [scanEv, setScanEv] = useState<ScanEvent | null>(null)
   const [sel, setSel] = useState<Set<string>>(new Set())
   const [keepers, setKeepers] = useState<Map<string, string>>(new Map())
   const [action, setAction] = useState<DiskAction>('move')
@@ -92,14 +95,16 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
   useEffect(() => { diskopsDrives().then(setDrives).catch(() => setDrives([])) }, [])
   const driveList = useMemo<DriveInfo[]>(() => {
     if (drives.length) return drives
-    // Gdy system nie podaje dysków, pokazujemy dyski, na których leżą zdjęcia z biblioteki.
-    const roots = [...new Set(all.map((p) => rootOf(p.path)))].sort()
-    return roots.map((root) => ({ root, kind: 'fixed' as const, total: 0, free: 0 }))
-  }, [drives, all])
+    return []
+  }, [drives])
   const drive = (root: string | null) => driveList.find((d) => root && d.root.toLowerCase() === root.toLowerCase())
 
   useEffect(() => {
-    const a = listen<[number, number]>('dup-progress', (e) => setScan({ done: e.payload[0], total: e.payload[1] }))
+    const a = listen<ScanEvent>('diskops-scan-progress', (e) => setScanEv(e.payload))
+    const a2 = listen<{ Ok?: ScanGroup[]; Err?: string }>('diskops-scan-done', (e) => {
+      if (e.payload.Ok) { setFound(e.payload.Ok); setScanEv((x) => x && { ...x, phase: 'done' }) }
+      else { setFound(null); if (e.payload.Err !== 'przerwano') say(`Błąd szukania: ${e.payload.Err}`, 'err'); setStep(1) }
+    })
     const b = listen<DiskEvent>('diskops-progress', (e) => {
       const p = e.payload
       setEv(p)
@@ -123,7 +128,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
       setStep(6)
       onChanged()
     })
-    return () => { for (const u of [a, b, c]) u.then((f) => f()) }
+    return () => { for (const u of [a, a2, b, c]) u.then((f) => f()) }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => {
@@ -133,19 +138,10 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
   }, [step, paused, startedAt])
 
   /* ---------- dane: grupy katalogów-duplikatów ---------- */
-  const groups = useMemo<Group[]>(() => {
-    if (!rels || !src) return []
-    const by = new Map<string, Group>()
-    for (const r of rels) {
-      if (!sameRoot(r.copy, src) || !r.withSub) continue
-      const near = r.kind !== 'identical' || !r.exact
-      const k = `${r.original}|${near ? 'n' : 'e'}`
-      const g = by.get(k) ?? { id: k, keeper: r.original, keeperFiles: r.originalCount, near, copies: [] }
-      g.copies.push({ path: r.copy, bytes: r.bytes, files: r.copyCount, locked: locked.some((l) => isInside(r.copy, l)) })
-      by.set(k, g)
-    }
-    return [...by.values()].filter((g) => g.copies.length > 0).sort((a, b) => b.copies.reduce((n, c) => n + c.bytes, 0) - a.copies.reduce((n, c) => n + c.bytes, 0))
-  }, [rels, src, locked])
+  const groups = useMemo<Group[]>(() => (found ?? []).map((g) => {
+    const keeper = pickKeeper(g.members, (p) => locked.some((l) => isInside(p, l)))
+    return { id: g.id, keeper, keeperFiles: g.files, near: false, copies: g.members.filter((m) => m !== keeper).map((m) => ({ path: m, bytes: g.bytes, files: g.files, locked: locked.some((l) => isInside(m, l)) })) }
+  }), [found, locked])
   const keeperOf = (g: Group) => keepers.get(g.id) ?? g.keeper
   /** Wszystkie katalogi grupy: oryginał (wskazany jako ten, który zostaje) pierwszy, potem kopie. */
   const copyList = (g: Group): Copy[] => {
@@ -158,19 +154,19 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
   const selected = allCopies.filter((c) => sel.has(c.path))
   const selBytes = selected.reduce((n, c) => n + c.bytes, 0)
   const reclaim = groups.reduce((n, g) => n + g.copies.reduce((m, c) => m + c.bytes, 0), 0)
-  const srcDrive = drive(src)
-  const noBin = !!srcDrive && srcDrive.kind !== 'fixed'
+  const srcRoot = rootOf(selected[0]?.path ?? picked[0] ?? '')
+  const srcLabel = picked.join(', ')
+  const srcDrive = drive(srcRoot)
+  const noBin = selected.some((c) => { const d = drive(rootOf(c.path)); return !!d && d.kind !== 'fixed' })
   const destDrive = drive(destRoot)
 
   /* ---------- akcje ---------- */
-  const analyse = async (root: string) => {
-    setSrc(root); setRels(null); setSel(new Set()); setKeepers(new Map()); setScan(null); setStep(2)
-    try {
-      const gs = await findDuplicates(null)
-      setRels(copyRelations(gs, all, locked, new Set()))
-      setScan({ done: 1, total: 1 })
-    } catch (e) { say(`Błąd analizy: ${e}`, 'err'); setStep(1) }
+  const startScan = async (roots: string[]) => {
+    setFound(null); setScanEv(null); setSel(new Set()); setKeepers(new Map()); setStep(2)
+    try { await diskopsScan(roots) } catch (e) { say(`${e}`, 'err'); setStep(1) }
   }
+  const togglePick = (root: string) => setPicked((p) => p.includes(root) ? p.filter((x) => x !== root) : [...p, root])
+  const addFolder = async () => { const d = await pickFolder('Wybierz folder do przeszukania'); if (d) setPicked((p) => p.includes(d) ? p : [...p, d]) }
   const toggle = (g: Group, path: string) => {
     const n = new Set(sel)
     if (n.has(path)) n.delete(path)
@@ -190,7 +186,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
   const options = (dryRun: boolean): DiskOptions => ({ destDir: action === 'move' ? destDir : null, afterMove: after, dryRun, confirm: word || null })
 
   const goPlan = () => {
-    if (!destRoot) { const d = [...driveList].filter((x) => src && !sameRoot(x.root, src)).sort((x, y) => y.free - x.free)[0]; if (d) { setDestRoot(d.root); setDestDir(`${d.root}FIBO_Duplikaty`) } }
+    if (!destRoot) { const d = [...driveList].filter((x) => !sameRoot(x.root, srcRoot)).sort((x, y) => y.free - x.free)[0]; if (d) { setDestRoot(d.root); setDestDir(`${d.root}FIBO_Duplikaty`) } }
     setDry({ busy: false, report: null }); setStep(4)
   }
   useEffect(() => {
@@ -223,13 +219,15 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
   let body = null
   if (step === 1) body = (
     <>
-      <div className="head"><div><h1 className="h1">Porządki na dysku: zduplikowane katalogi</h1><p className="sub">Wskaż dysk do przeanalizowania. Analiza tylko czyta i niczego nie zmienia. Wszystko dzieje się na tym komputerze i w sieci lokalnej, bez połączeń z internetem.</p></div></div>
-      {driveList.length === 0 && <div className="sec">Biblioteka jest pusta. Dodaj folder ze zdjęciami, żeby szukać duplikatów katalogów.</div>}
+      <div className="head"><div><h1 className="h1">Porządki na dysku: zduplikowane katalogi</h1><p className="sub">Zaznacz jeden lub kilka dysków (albo foldery). FIBO przeszuka je bezpośrednio i porówna katalogi także między dyskami, bez dodawania ich do biblioteki zdjęć. Skan tylko czyta i niczego nie zmienia. Wszystko dzieje się na tym komputerze i w sieci lokalnej, bez internetu.</p></div></div>
+      {driveList.length === 0 && <div className="sec">Nie wykryto dysków. Użyj przycisku „Dodaj folder”, żeby wskazać miejsce do przeszukania.</div>}
       <div className="grid drives">
         {driveList.map((d) => {
           const used = d.total ? Math.round((d.total - d.free) / d.total * 100) : 0
+          const on = picked.includes(d.root)
           return (
-            <button key={d.root} className={`drive ${src === d.root ? 'sel' : ''}`} onClick={() => analyse(d.root)}>
+            <button key={d.root} className={`drive ${on ? 'sel' : ''}`} aria-pressed={on} onClick={() => togglePick(d.root)}>
+              <span className="tick"><Check size={16} /></span>
               <div className="dn"><i><FolderOpen size={22} /></i><div>{d.root}<div className="muted" style={{ font: '400 12.5px system-ui' }}>{kindLabel(d.kind)}{d.kind === 'network' ? ' · wolniejszy odczyt, możliwe zerwania' : ''}</div></div></div>
               {d.total > 0 && <><div className="bar tall" style={{ marginTop: 14 }}><span style={{ width: `${used}%`, background: used > 85 ? 'var(--hook)' : 'var(--accent)' }} /></div>
                 <div className="meta"><span>Zajęte {fmtB(d.total - d.free)} ({used}%)</span><span>Wolne {fmtB(d.free)}</span></div></>}
@@ -238,18 +236,35 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
           )
         })}
       </div>
+      <div className="sec"><h3>Wybrane miejsca ({picked.length})</h3>
+        <div className="chips" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {picked.map((p) => <span key={p} className="chip acc">{p}<button className="bare" aria-label={`Usuń ${p}`} onClick={() => togglePick(p)} style={{ minHeight: 0, padding: 0, border: 0, background: 'transparent' }}><X size={14} /></button></span>)}
+          {picked.length === 0 && <span className="muted">Nic nie wybrano.</span>}
+        </div>
+        <div style={{ display: 'flex', gap: 10, marginTop: 12, flexWrap: 'wrap' }}>
+          <button onClick={addFolder}><FolderOpen size={15} /> Dodaj folder…</button>
+          <button className="hook" disabled={picked.length === 0} onClick={() => startScan(picked)}><ScanSearch size={16} /> Szukaj duplikatów ({picked.length})</button>
+        </div>
+        <p className="muted" style={{ fontSize: 13, margin: '10px 0 0' }}>Katalogi są uznane za identyczne dopiero po porównaniu sum SHA-256 każdego pliku. Pomijamy Kosz, foldery systemowe i dyski spoza komputera i sieci lokalnej.</p></div>
     </>
   )
   if (step === 2) {
-    const p = scan && scan.total ? Math.min(100, Math.round(scan.done / scan.total * 100)) : 0
+    const walking = scanEv?.phase !== 'hash' && scanEv?.phase !== 'done'
+    const p = found ? 100 : scanEv && scanEv.phase === 'hash' && scanEv.total ? Math.min(99, Math.round(scanEv.done / scanEv.total * 100)) : 0
     body = (
       <>
-        <div className="head"><div><h1 className="h1">Analizuję dysk {src}</h1><p className="sub">Tryb tylko do odczytu. Porównuję całe katalogi po sumach kontrolnych zdjęć.</p></div></div>
+        <div className="head"><div><h1 className="h1">Przeszukuję: {srcLabel || picked.join(', ')}</h1><p className="sub">Tryb tylko do odczytu. Można przerwać w dowolnej chwili, nic nie zostało zmienione.</p></div>
+          {!found && <button className="danger" onClick={() => { diskopsScanCancel() }}>Przerwij</button>}</div>
         <div className="sec"><div className="scan">
-          <div className="dcring"><svg viewBox="0 0 120 120" width="220" height="220"><circle cx="60" cy="60" r="52" fill="none" stroke="color-mix(in srgb,var(--muted) 22%,transparent)" strokeWidth="10" /><circle cx="60" cy="60" r="52" fill="none" stroke="var(--accent)" strokeWidth="10" strokeLinecap="round" strokeDasharray={`${326.7 * p / 100} 326.7`} transform="rotate(-90 60 60)" /></svg><div className="c"><div><b>{p}%</b></div></div></div>
+          <div className="dcring"><svg viewBox="0 0 120 120" width="220" height="220"><circle cx="60" cy="60" r="52" fill="none" stroke="color-mix(in srgb,var(--muted) 22%,transparent)" strokeWidth="10" /><circle cx="60" cy="60" r="52" fill="none" stroke="var(--accent)" strokeWidth="10" strokeLinecap="round" strokeDasharray={`${326.7 * p / 100} 326.7`} transform="rotate(-90 60 60)" /></svg><div className="c"><div><b>{walking && !found ? '…' : `${p}%`}</b><div className="muted" style={{ fontSize: 13 }}>{fmt(scanEv?.files ?? 0)} plików<br />{fmt(scanEv?.dirs ?? 0)} folderów</div></div></div></div>
           <div>
-            {rels ? <><b>Gotowe: {groups.length} grup zduplikowanych katalogów.</b><div className="muted">Do odzyskania do {fmtB(reclaim)}, jeśli zostanie po jednej kopii.</div>
-              <button className="primary" style={{ marginTop: 12, width: 'auto' }} onClick={() => setStep(3)}>Zobacz duplikaty</button></> : <><b>Szukam…</b><div className="muted">Można zamknąć to okno, analiza działa w tle.</div></>}
+            <div className="stages">
+              <div className={`stage ${!walking || found ? 'done' : 'act'}`}><span className="si">{!walking || found ? '✓' : 1}</span><div><b>Przeglądanie katalogów</b><br /><small>Nazwy i rozmiary plików, bez czytania ich zawartości</small></div></div>
+              <div className={`stage ${found ? 'done' : !walking ? 'act' : ''}`}><span className="si">{found ? '✓' : 2}</span><div><b>Potwierdzanie sumami SHA-256</b><br /><small>Tylko katalogi, które wyglądają na kopie: czytamy ich pliki</small>{!walking && !found && <div className="comet-track" style={{ height: 8, margin: '8px 8px 0 0' }}><div className="comet" style={{ width: `${p}%` }} /></div>}</div></div>
+            </div>
+            {scanEv?.current && !found && <p className="muted mono" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{scanEv.current}</p>}
+            {found && <><b>Gotowe: {groups.length} grup zduplikowanych katalogów.</b><div className="muted">Do odzyskania do {fmtB(reclaim)}, jeśli zostanie po jednej kopii.</div>
+              <button className="primary" style={{ marginTop: 12, width: 'auto' }} onClick={() => setStep(3)}>Zobacz duplikaty</button></>}
           </div>
         </div></div>
       </>
@@ -257,7 +272,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
   }
   if (step === 3) body = (
     <>
-      <div className="head"><div><h1 className="h1">Zduplikowane katalogi na {src}</h1><p className="sub">Zaznacz ptaszkiem katalogi, którymi chcesz się zająć. W każdej grupie jedna kopia zawsze zostaje.</p></div>
+      <div className="head"><div><h1 className="h1">Zduplikowane katalogi: {srcLabel}</h1><p className="sub">Zaznacz ptaszkiem katalogi, którymi chcesz się zająć. W każdej grupie jedna kopia zawsze zostaje.</p></div>
         <button onClick={() => setStep(1)}>Inny dysk</button></div>
       <div className="kpis">
         <div className="kpi"><small>GRUP DUPLIKATÓW</small><b>{groups.length}</b><em>{allCopies.length - groups.length} zbędnych kopii</em></div>
@@ -269,7 +284,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
       {groups.map((g) => (
         <div className="group" key={g.id}>
           <div className="gh">
-            <div className="gt">{leafOf(g.keeper)}<small>{copyList(g).length} katalogi · {fmt(g.keeperFiles)} zdjęć w oryginale</small></div>
+            <div className="gt">{leafOf(g.keeper)}<small>{copyList(g).length} katalogi · {fmt(g.keeperFiles)} plików w oryginale</small></div>
             {g.near ? <span className="chip warn sm">część zdjęć tylko w jednym z katalogów: tylko przeniesienie</span> : <span className="chip ok sm"><Check size={12} /> identyczne zdjęcia (SHA-256)</span>}
             <button className="tonal" style={{ minHeight: 34, padding: '4px 12px' }} onClick={() => selectGroup(g)}>Zaznacz kopie</button>
           </div>
@@ -279,7 +294,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
               <div key={c.path} className={`copy ${sel.has(c.path) ? 'sel' : ''} ${keep ? 'keep' : ''}`}>
                 <button className="cb" aria-label={`Zaznacz ${leafOf(c.path)}`} disabled={keep || c.locked} onClick={() => toggle(g, c.path)}><Check size={18} /></button>
                 <div className="info"><div className="path"><span>{dirOf(c.path)}\</span>{leafOf(c.path)}</div>
-                  <div className="facts"><span>{fmtB(c.bytes)}</span><span>{fmt(c.files)} zdjęć</span>{c.locked && <span><Lock size={12} /> chroniony</span>}</div></div>
+                  <div className="facts"><span>{fmtB(c.bytes)}</span><span>{fmt(c.files)} plików</span>{c.locked && <span><Lock size={12} /> chroniony</span>}</div></div>
                 <div className="rt">{keep ? <span className="chip ok sm">Oryginał (zostaje)</span> : !c.locked && <button className="text" style={{ minHeight: 32, fontSize: 13 }} onClick={() => chooseKeeper(g, c.path)}>Ten zostaje</button>}</div>
               </div>
             )
@@ -293,8 +308,8 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
           <button className={action === 'trash' ? 'on tr' : ''} onClick={() => setAction('trash')}><Trash2 size={15} /> Do Kosza</button>
           <button className={action === 'delete' ? 'on dl' : ''} onClick={() => setAction('delete')} disabled={selected.some((c) => c.g.near)}><X size={15} /> Usuń trwale</button>
         </div>
-        {action === 'trash' && noBin && <span style={{ color: 'var(--err)', fontSize: 13 }}>Dysk {src} nie ma Kosza Windows, więc skasowałoby to pliki od razu. Wybierz „Przenieś”.</span>}
-        <button className="hook" disabled={selected.length === 0 || (action === 'trash' && noBin) || (action === 'move' && driveList.filter((d) => !src || !sameRoot(d.root, src)).length === 0)} onClick={goPlan}>Dalej: plan i kontrola</button>
+        {action === 'trash' && noBin && <span style={{ color: 'var(--err)', fontSize: 13 }}>Któryś z zaznaczonych dysków nie ma Kosza Windows, więc skasowałoby to pliki od razu. Wybierz „Przenieś”.</span>}
+        <button className="hook" disabled={selected.length === 0 || (action === 'trash' && noBin) || (action === 'move' && driveList.filter((d) => !sameRoot(d.root, srcRoot)).length === 0)} onClick={goPlan}>Dalej: plan i kontrola</button>
       </div></div>
     </>
   )
@@ -309,7 +324,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
             <div className="opts">
               <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Dysk docelowy</label>
                 <select aria-label="Dysk docelowy" value={destRoot ?? ''} onChange={(e) => { setDestRoot(e.target.value); setDestDir(`${e.target.value}FIBO_Duplikaty`) }} style={{ width: '100%', minHeight: 44, borderRadius: 14 }}>
-                  {driveList.filter((d) => !src || !sameRoot(d.root, src)).map((d) => <option key={d.root} value={d.root}>{d.root} ({kindLabel(d.kind)}){d.total ? `, wolne ${fmtB(d.free)}` : ''}</option>)}
+                  {driveList.filter((d) => !sameRoot(d.root, srcRoot)).map((d) => <option key={d.root} value={d.root}>{d.root} ({kindLabel(d.kind)}){d.total ? `, wolne ${fmtB(d.free)}` : ''}</option>)}
                 </select></div>
               <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Folder docelowy</label><input className="dir" aria-label="Folder docelowy" type="text" value={destDir} onChange={(e) => setDestDir(e.target.value)} /></div>
             </div>
@@ -422,7 +437,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
       <div className="head"><div><h1 className="h1">{report.aborted ? 'Przerwano: nic nie zginęło' : report.results.some((r) => r.status === 'failed') ? 'Zakończono z uwagami: nic nie zginęło' : 'Gotowe: nic nie zginęło'}</h1></div></div>
       <div className="donebox"><span style={{ color: 'var(--ok)', fontSize: 38 }}>✓</span><div style={{ flex: 1 }}>
         <b style={{ fontSize: 18 }}>{report.dryRun ? 'Symulacja zakończona.' : action === 'move' ? `Przeniesiono ${fmtB(report.bytesDone)} z weryfikacją każdego pliku.` : action === 'trash' ? `${fmtB(report.bytesDone)} w Koszu Windows.` : `Usunięto trwale ${fmtB(report.bytesDone)}.`}</b>
-        <div className="muted">Zwolniono {fmtB(report.freed)} na {src} · 0 B wysłano do internetu</div></div></div>
+        <div className="muted">Zwolniono {fmtB(report.freed)} na dyskach źródłowych · 0 B wysłano do internetu</div></div></div>
       <div className="sec"><h3>Podsumowanie w wykresach</h3>
         <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'center' }}>
           <div style={{ textAlign: 'center' }}><Donut label="Udział katalogów: gotowe, nie wykonano, pominięto" parts={[
@@ -440,7 +455,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
         {report.results.map((r) => <tr key={r.source}><td className="mono">{r.source}{r.dest ? <><br /><span className="muted">→ {r.dest}</span></> : null}</td><td><span className={`chip sm ${r.status === 'done' ? 'ok' : r.status === 'failed' ? 'err' : 'warn'}`}>{r.status === 'done' ? 'gotowe' : r.status === 'failed' ? 'nie wykonano' : 'pominięto'}</span> <span className="muted">{r.message}</span></td><td className="n">{fmtB(r.bytes)}</td></tr>)}
       </tbody></table>
         <p className="muted" style={{ fontSize: 13 }}>Dziennik: <span className="mono">{journal}</span>. Oryginały przeniesione do Kosza lub kwarantanny można stamtąd przywrócić.</p></div>
-      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}><button className="hook" onClick={() => { setSel(new Set()); setRels(null); if (src) analyse(src) }}>Szukaj dalej na {src}</button><button onClick={() => { setSel(new Set()); setStep(1) }}>Wybór dysku</button></div>
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}><button className="hook" onClick={() => { setSel(new Set()); startScan(picked) }}>Szukaj ponownie</button><button onClick={() => { setSel(new Set()); setStep(1) }}>Wybór dysku</button></div>
     </>
   )
   return <div className="dc">{stepper}{body}</div>

@@ -733,6 +733,166 @@ fn release(env: &dyn Env, src: &Path) -> Result<String, String> {
     Ok(format!("kopia zweryfikowana, oryginał w folderze {QUARANTINE}"))
 }
 
+
+/* ===== Skan duplikatów katalogów po ścieżkach (bez biblioteki) ===== */
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanGroup {
+    /// Skrót zawartości: stabilny identyfikator grupy.
+    pub id: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// Identyczne katalogi (pełne ścieżki), z różnych miejsc i dysków.
+    pub members: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanEvent {
+    /// walk, hash, done
+    pub phase: String,
+    pub dirs: u64,
+    pub files: u64,
+    pub done: u64,
+    pub total: u64,
+    pub current: String,
+}
+
+const SKIP_DIRS: &[&str] = &["$recycle.bin", "system volume information", "recycler", QUARANTINE, ".git", "node_modules"];
+
+struct DirInfo {
+    path: PathBuf,
+    sig: String,
+    files: u64,
+    bytes: u64,
+}
+
+fn skip_dir(name: &str, whole_drive: bool) -> bool {
+    let n = name.to_lowercase();
+    SKIP_DIRS.contains(&n.as_str()) || (whole_drive && ["windows", "program files", "program files (x86)", "programdata", "appdata"].contains(&n.as_str()))
+}
+
+/// Podpis katalogu jako drzewo Merkle z nazw i rozmiarów (bez nazwy samego katalogu, żeby kopie pod inną nazwą też się zgadzały).
+fn signature(dir: &Path, whole_drive: bool, ctl: &Ctl, infos: &mut Vec<DirInfo>, ev: &mut ScanEvent, emit: &dyn Fn(&ScanEvent)) -> Result<(String, u64, u64), String> {
+    gate(ctl)?;
+    let mut entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(Result::ok).collect(),
+        Err(_) => return Ok((String::new(), 0, 0)), // brak dostępu: katalog pomijamy
+    };
+    entries.sort_by_key(|e| e.file_name());
+    let mut h = Sha256::new();
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for e in entries {
+        let Ok(ft) = e.file_type() else { continue };
+        let name = e.file_name().to_string_lossy().to_string();
+        if ft.is_file() {
+            if name.ends_with(".fibo-part") {
+                continue;
+            }
+            let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+            h.update(format!("F\0{name}\0{sz}\n").as_bytes());
+            files += 1;
+            bytes += sz;
+            ev.files += 1;
+        } else if ft.is_dir() {
+            if skip_dir(&name, whole_drive) {
+                continue;
+            }
+            let (sig, f, b) = signature(&e.path(), false, ctl, infos, ev, emit)?;
+            if f > 0 {
+                h.update(format!("D\0{name}\0{sig}\n").as_bytes());
+                files += f;
+                bytes += b;
+            }
+        }
+        // dowiązania i pliki specjalne: pomijane w podpisie (a katalogi z nimi odrzuci później tree_hash)
+    }
+    ev.dirs += 1;
+    if ev.dirs % 200 == 0 {
+        ev.current = dir.display().to_string();
+        emit(ev);
+    }
+    let sig = hex(&h.finalize());
+    if files > 0 {
+        infos.push(DirInfo { path: dir.to_path_buf(), sig: sig.clone(), files, bytes });
+    }
+    Ok((sig, files, bytes))
+}
+
+/// Szuka identycznych katalogów w podanych miejscach (dyski lub foldery). Nic nie zmienia. Kandydaci z tym samym podpisem
+/// są potwierdzani sumami SHA-256 wszystkich plików, więc w wyniku są tylko katalogi o identycznej zawartości.
+pub fn scan_duplicates(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEvent)) -> Result<Vec<ScanGroup>, String> {
+    let mut infos = Vec::new();
+    let mut ev = ScanEvent { phase: "walk".into(), ..Default::default() };
+    for r in roots {
+        if !r.is_dir() {
+            return Err(format!("Nie ma katalogu lub dysku: {}", r.display()));
+        }
+        let whole = r.parent().is_none();
+        signature(r, whole, ctl, &mut infos, &mut ev, emit)?;
+    }
+    emit(&ev);
+    // Kandydaci: ten sam podpis, co najmniej dwa miejsca. Korzenie skanu nie są kandydatami do usunięcia, jeśli leżą jeden w drugim (to ta sama zawartość).
+    let mut by: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, d) in infos.iter().enumerate() {
+        by.entry(d.sig.clone()).or_default().push(i);
+    }
+    let cands: Vec<Vec<usize>> = by.into_values().filter(|v| v.len() > 1).collect();
+    let total: u64 = cands.iter().flat_map(|g| g.iter()).map(|&i| infos[i].bytes).sum();
+    ev.phase = "hash".into();
+    ev.total = total;
+    emit(&ev);
+    let mut confirmed: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let mut done = 0u64;
+    for g in &cands {
+        for &i in g {
+            ev.current = infos[i].path.display().to_string();
+            let mut last = ev.done;
+            let h = match tree_hash(&infos[i].path, ctl, |n| {
+                done += n;
+                ev.done = done;
+                if done - last > 64 << 20 {
+                    last = done;
+                    emit(&ev);
+                }
+            }) {
+                Ok(h) => h,
+                Err(e) if e == "przerwano" => return Err(e),
+                Err(_) => continue, // nieczytelny lub z dowiązaniami: bez ryzyka pomijamy
+            };
+            confirmed.entry(format!("{}:{h}", infos[i].sig)).or_default().push(i);
+        }
+    }
+    let mut groups: Vec<(String, Vec<usize>)> = confirmed.into_iter().filter(|(_, v)| v.len() > 1).collect();
+    // Katalogi zagnieżdżone w powielonym katalogu (podfoldery kopii) nie są osobnymi duplikatami.
+    let member_paths: Vec<(usize, Vec<PathBuf>)> = groups.iter().enumerate().map(|(gi, (_, v))| (gi, v.iter().map(|&i| norm(&infos[i].path)).collect())).collect();
+    let nested = |gi: usize| -> bool {
+        let mine = &member_paths[gi].1;
+        member_paths.iter().any(|(hj, others)| {
+            *hj != gi && mine.iter().all(|m| others.iter().any(|o| m != o && m.starts_with(o)))
+        })
+    };
+    let drop: Vec<bool> = (0..groups.len()).map(nested).collect();
+    let mut i = 0;
+    groups.retain(|_| {
+        i += 1;
+        !drop[i - 1]
+    });
+    let mut out: Vec<ScanGroup> = groups
+        .into_iter()
+        .map(|(id, v)| {
+            let mut members: Vec<String> = v.iter().map(|&i| infos[i].path.display().to_string()).collect();
+            members.sort();
+            ScanGroup { id, files: infos[v[0]].files, bytes: infos[v[0]].bytes, members }
+        })
+        .collect();
+    out.sort_by(|a, b| (b.bytes * (b.members.len() as u64 - 1)).cmp(&(a.bytes * (a.members.len() as u64 - 1))));
+    ev.phase = "done".into();
+    emit(&ev);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,6 +1128,37 @@ mod tests {
         mk(&t2);
         fs::write(t2.join("sub/b.jpg"), b"hellX").unwrap();
         assert_ne!(tree_hash(&t1, &Ctl::default(), |_| {}).unwrap(), tree_hash(&t2, &Ctl::default(), |_| {}).unwrap());
+    }
+
+    #[test]
+    fn scan_finds_identical_dirs_across_roots_and_skips_nested_and_different() {
+        let r = tmp("scan");
+        let (a, b) = (r.join("dysk1"), r.join("dysk2"));
+        mk(&a.join("Ślub"));
+        mk(&b.join("Ślub - kopia"));
+        fs::create_dir_all(a.join("inne")).unwrap();
+        fs::write(a.join("inne/a.jpg"), b"zupelnie inne").unwrap();
+        fs::write(b.join("Ślub - kopia/sub/extra.txt"), b"x").unwrap(); // różny: nie jest duplikatem
+        let ctl = Ctl::default();
+        let none = scan_duplicates(&[a.clone(), b.clone()], &ctl, &|_| {}).unwrap();
+        assert!(none.iter().all(|g| !g.members.iter().any(|m| m.contains("kopia"))), "katalog z dodatkowym plikiem nie może być duplikatem");
+        fs::remove_file(b.join("Ślub - kopia/sub/extra.txt")).unwrap();
+        let g = scan_duplicates(&[a.clone(), b.clone()], &ctl, &|_| {}).unwrap();
+        let top = g.iter().find(|g| g.members.iter().any(|m| m.ends_with("Ślub"))).expect("grupa Ślub");
+        assert_eq!(top.members.len(), 2);
+        assert_eq!(top.files, 2);
+        // Podkatalog sub też jest identyczny w obu kopiach, ale jako zagnieżdżony nie tworzy osobnej grupy.
+        assert!(!g.iter().any(|g| g.members.iter().any(|m| m.ends_with("sub"))));
+    }
+
+    #[test]
+    fn scan_cancel_returns_error() {
+        let r = tmp("scancancel");
+        mk(&r.join("a"));
+        mk(&r.join("b"));
+        let ctl = Ctl::default();
+        ctl.set(2);
+        assert!(scan_duplicates(&[r.clone()], &ctl, &|_| {}).is_err());
     }
 
     #[test]

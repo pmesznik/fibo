@@ -190,6 +190,24 @@ function respond(cmd: string, args: Record<string, unknown> = {}): unknown | Pro
     case 'diskops_start': { mockCtl = 'run'; mockDiskRun(args.ops as { source: string }[]); return 'C:\\Users\\Ola\\AppData\\Roaming\\pl.local.menedzerzdjec\\dziennik\\duplikaty-2026-12-07.jsonl' }
     case 'diskops_control': mockCtl = args.cmd === 'pause' ? 'pause' : args.cmd === 'cancel' ? 'cancel' : 'run'; return null
     case 'diskops_running': return false
+    case 'diskops_scan': {
+      let p = 0
+      const t = setInterval(() => {
+        p += 8
+        emitMock('diskops-scan-progress', { phase: p < 40 ? 'walk' : 'hash', dirs: p * 900, files: p * 7000, done: p * 4e9, total: 800e9, current: 'D:\\Zdjęcia\\2019' })
+        if (p >= 100) {
+          clearInterval(t)
+          const g = (id: string, name: string, bytes: number, files: number, members: string[]) => ({ id, files, bytes, members, name })
+          emitMock('diskops-scan-done', { Ok: [
+            g('1', 'Chorwacja', 48.2e9, 3412, ['D:\\Zdjęcia\\2019\\Chorwacja 2019', 'D:\\Import\\Telefon\\Chorwacja_kopia', 'Z:\\Backup_stary\\Chorwacja 2019']),
+            g('2', 'Ślub', 112.4e9, 8904, ['D:\\Zdjęcia\\Rodzina\\Ślub', 'E:\\Archiwum\\Ślub - kopia']),
+            g('3', 'Dron', 186e9, 612, ['D:\\Wideo\\Dron Mazury 2022', 'D:\\Karty SD\\2022-07\\DCIM_DJI']),
+          ] })
+        }
+      }, 400)
+      return null
+    }
+    case 'diskops_scan_cancel': return null
     case 'find_duplicates': return mockDupGroups()
     case 'trash_duplicates': { const items = (args as { items: { id: number }[] }).items; return { trashed: items.length, skipped: [], log: 'C:/Users/Ola/AppData/Roaming/pl.local.menedzerzdjec/usuniete-duplikaty.log' } }
     case 'photo_face_stats': return photos.filter((p) => p.id % 3 === 0).map((p) => [p.id, 1 + (p.id % 3), 0.8])

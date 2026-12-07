@@ -332,3 +332,9 @@ export const diskopsPlan = (ops: DiskOp[], options: DiskOptions) => invoke<DiskP
 /** Uruchamia w tle; zwraca ścieżkę dziennika. Postęp: zdarzenie `diskops-progress`, koniec: `diskops-done`. */
 export const diskopsStart = (ops: DiskOp[], options: DiskOptions) => invoke<string>('diskops_start', { ops, options })
 export const diskopsControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<void>('diskops_control', { cmd })
+
+export type ScanGroup = { id: string; files: number; bytes: number; members: string[] }
+export type ScanEvent = { phase: 'walk' | 'hash' | 'done'; dirs: number; files: number; done: number; total: number; current: string }
+/** Szuka identycznych katalogów w wybranych dyskach i folderach bez dodawania ich do biblioteki. Postęp: `diskops-scan-progress`, wynik: `diskops-scan-done`. */
+export const diskopsScan = (roots: string[]) => invoke<void>('diskops_scan', { roots })
+export const diskopsScanCancel = () => invoke<void>('diskops_scan_cancel')

@@ -15,6 +15,8 @@ use crate::{jobs, AppState};
 
 static CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static SCAN_CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
+static SCANNING: AtomicBool = AtomicBool::new(false);
 
 fn ctl() -> Arc<Ctl> {
     CTL.get_or_init(|| Arc::new(Ctl::default())).clone()
@@ -181,3 +183,33 @@ pub fn diskops_running() -> bool {
     RUNNING.load(Ordering::SeqCst)
 }
 
+
+/// Skanuje wskazane dyski i foldery (jeden lub kilka) w poszukiwaniu identycznych katalogów, bez dodawania ich do biblioteki.
+/// Tylko odczyt. Postęp: `diskops-scan-progress`, koniec: `diskops-scan-done` (lista grup albo błąd).
+#[tauri::command]
+pub fn diskops_scan(app: AppHandle, roots: Vec<String>) -> Result<(), String> {
+    if roots.is_empty() {
+        return Err("Wskaż dysk lub folder do przeszukania".into());
+    }
+    if SCANNING.swap(true, Ordering::SeqCst) {
+        return Err("Poprzednie szukanie jeszcze trwa".into());
+    }
+    let c = SCAN_CTL.get_or_init(|| Arc::new(Ctl::default())).clone();
+    c.set(0);
+    std::thread::spawn(move || {
+        let paths: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
+        let res = core::scan_duplicates(&paths, &c, &|e| {
+            let _ = app.emit("diskops-scan-progress", e);
+        });
+        let _ = app.emit("diskops-scan-done", &res);
+        SCANNING.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn diskops_scan_cancel() {
+    if let Some(c) = SCAN_CTL.get() {
+        c.set(2);
+    }
+}

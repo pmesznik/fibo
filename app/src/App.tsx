@@ -1797,7 +1797,7 @@ export default function App() {
           </div>
         )}
 
-        {mode === 'disk' && <DiskCleanup all={all} locked={locked} say={say} onChanged={() => { reload() }} />}
+        {mode === 'disk' && <DiskCleanup locked={locked} say={say} onChanged={() => { reload() }} />}
 
         {mode === 'people' && (
           <People say={say} ask={setConfirm} onChanged={() => {}} faceSize={faceSize} onFaceSize={setFaceSize}
