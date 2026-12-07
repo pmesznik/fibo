@@ -18,6 +18,7 @@ import { PropsDialog } from './PropsDialog'
 import { CheckDialog } from './CheckDialog'
 import { getClip, pasteEditToPhotos } from './editor/batch'
 import { Duplicates } from './Duplicates'
+import { DiskCleanup } from './DiskCleanup'
 import { UpdateDialog, useUpdater } from './Updater'
 import { exportSidecars, getSidecarEnabled, importSidecars, setSidecarEnabled } from './api'
 import {
@@ -63,7 +64,7 @@ import {
 const setCache = new WeakMap<number[], Set<number>>()
 const setOf = (a: number[]) => { let s = setCache.get(a); if (!s) { s = new Set(a); setCache.set(a, s) } return s }
 
-type Mode = 'library' | 'albums' | 'favs' | 'people' | 'dups' | 'map'
+type Mode = 'library' | 'albums' | 'favs' | 'people' | 'dups' | 'disk' | 'map'
 type Sort = 'date-desc' | 'date-asc' | 'name' | 'rating' | 'size' | 'custom'
 type Group = 'year' | 'month' | 'none'
 type Theme = 'auto' | 'light' | 'dark'
@@ -95,6 +96,7 @@ const TABS: { id: Mode; icon: typeof Images; label: string }[] = [
   { id: 'favs', icon: Heart, label: 'Ulubione' },
   { id: 'people', icon: Users, label: 'Osoby' },
   { id: 'dups', icon: Copy, label: 'Duplikaty' },
+  { id: 'disk', icon: Save, label: 'Porządki' },
   { id: 'map', icon: MapPin, label: 'Mapa' },
 ]
 
@@ -1794,6 +1796,8 @@ export default function App() {
             />
           </div>
         )}
+
+        {mode === 'disk' && <DiskCleanup all={all} locked={locked} say={say} onChanged={() => { reload() }} />}
 
         {mode === 'people' && (
           <People say={say} ask={setConfirm} onChanged={() => {}} faceSize={faceSize} onFaceSize={setFaceSize}

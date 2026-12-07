@@ -105,6 +105,31 @@ for (const [o, c] of DUP_COPY) {
 }
 for (const [o, c] of DUP_DL) { const src = photos[o], p = photos[c]; p.path = `C:\\Users\\Ola\\Downloads\\${src.name.replace('.jpg', ' (1).jpg')}`; p.name = src.name; p.size = src.size }
 const mockLocked = new Set<string>()
+// Porządki na dysku: dyski i symulowany przebieg przenoszenia (bez prawdziwych plików).
+const GBN = 1_000_000_000
+let mockCtl: 'run' | 'pause' | 'cancel' = 'run'
+const emitMock = (e: string, p: unknown) => (window as unknown as { __mockEmit: (e: string, p: unknown) => void }).__mockEmit(e, p)
+function mockDiskRun(ops: { source: string }[]) {
+  const sizes = ops.map((_, i) => (6 + i * 3) * GBN)
+  const total = sizes.reduce((a, b) => a + b, 0)
+  let done = 0, tick = 0
+  const t = setInterval(() => {
+    if (mockCtl === 'pause') return
+    if (mockCtl === 'cancel') { clearInterval(t); emitMock('diskops-done', { Ok: { results: [], aborted: true, bytesDone: done, freed: done, dryRun: false } }); return }
+    done = Math.min(total, done + total / 70); tick++
+    let acc = 0, item = 0
+    for (let i = 0; i < sizes.length; i++) { if (done >= acc + sizes[i]) { acc += sizes[i]; item = i + 1 } }
+    item = Math.min(item, ops.length - 1)
+    const into = done - acc
+    const phase = tick % 9 === 0 ? 'offline' : into < sizes[item] * 0.6 ? 'copy' : 'verify'
+    emitMock('diskops-progress', { phase, item, items: ops.length, leaf: ops[item].source.split(/[\\/]/).pop(), totalBytes: total, copied: Math.min(total, done * 1.05), verified: done * 0.95, freed: acc, filesDone: Math.round(done / 4e6), filesTotal: Math.round(total / 4e6), rate: 90e6 + 30e6 * Math.sin(tick / 4), message: phase === 'offline' ? 'Połączenie z \\\\NAS-DOM\\Foto przerwane' : '' })
+    if (done >= total) {
+      clearInterval(t)
+      emitMock('diskops-done', { Ok: { results: ops.map((o, i) => ({ source: o.source, dest: 'E:\\FIBO_Duplikaty\\' + o.source.split(/[\\/]/).pop(), status: 'done', bytes: sizes[i], files: Math.round(sizes[i] / 4e6), message: 'kopia zweryfikowana, oryginał w Koszu' })), aborted: false, bytesDone: total, freed: total, dryRun: false } })
+    }
+  }, 500)
+}
+
 const mockDupGroups = () => [
   ...DUP_COPY.map(([o, c]) => ({ kind: 'exact', ids: [o + 1, c + 1] })),
   ...DUP_DL.map(([o, c]) => ({ kind: 'exact', ids: [o + 1, c + 1] })),
@@ -149,6 +174,22 @@ function respond(cmd: string, args: Record<string, unknown> = {}): unknown | Pro
     case 'photo_people': return [{ id: 1, name: 'Mama', face: 100 }, { id: 3, name: 'Alunia', face: 300 }]
     case 'photo_exif': return [['Aparat', 'Canon EOS R6'], ['Czas naświetlania', '1/250 s'], ['Przysłona', 'f/2.8'], ['ISO', '200'], ['Ogniskowa', '50 mm']]
     case 'has_original': return false
+    case 'diskops_drives': return [
+      { root: 'C:\\', kind: 'fixed', total: 476 * GBN, free: 164 * GBN },
+      { root: 'D:\\', kind: 'fixed', total: 4000 * GBN, free: 380 * GBN },
+      { root: 'E:\\', kind: 'removable', total: 6000 * GBN, free: 3850 * GBN },
+      { root: 'Z:\\', kind: 'network', total: 8000 * GBN, free: 3000 * GBN },
+    ]
+    case 'diskops_plan': {
+      const ops = args.ops as { source: string; action: string }[]
+      const need = ops.length * 9 * GBN
+      const free = 3850 * GBN
+      const nobin = ops.some((o) => o.action === 'trash' && o.source.startsWith('Z:'))
+      return { checks: nobin ? [{ level: 'err', title: 'Brak Kosza', text: 'Ten dysk nie ma Kosza Windows, więc „do Kosza” skasowałoby pliki od razu.' }] : [], space: { need, free, margin: Math.max(10 * GBN, need / 20), level: 'ok' }, need, sourceKind: 'fixed', destKind: 'removable' }
+    }
+    case 'diskops_start': { mockCtl = 'run'; mockDiskRun(args.ops as { source: string }[]); return 'C:\\Users\\Ola\\AppData\\Roaming\\pl.local.menedzerzdjec\\dziennik\\duplikaty-2026-12-07.jsonl' }
+    case 'diskops_control': mockCtl = args.cmd === 'pause' ? 'pause' : args.cmd === 'cancel' ? 'cancel' : 'run'; return null
+    case 'diskops_running': return false
     case 'find_duplicates': return mockDupGroups()
     case 'trash_duplicates': { const items = (args as { items: { id: number }[] }).items; return { trashed: items.length, skipped: [], log: 'C:/Users/Ola/AppData/Roaming/pl.local.menedzerzdjec/usuniete-duplikaty.log' } }
     case 'photo_face_stats': return photos.filter((p) => p.id % 3 === 0).map((p) => [p.id, 1 + (p.id % 3), 0.8])

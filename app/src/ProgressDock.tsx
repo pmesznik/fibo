@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { CalendarDays, Search, Check, Copy, Download, Images, Pause, RefreshCw, RotateCw, Save, Users, Wand2, X } from './FiboIcons'
 import { clipStart, clipStop, ocrStart, ocrStop, facesStart, facesStop, inTauri, type FacesProgress } from './api'
 
-type Kind = 'scan' | 'faces' | 'dups' | 'backup' | 'colors' | 'rotate' | 'export' | 'gallery' | 'pdf' | 'gif' | 'import' | 'check' | 'refresh' | 'sidecar' | 'paste' | 'calendar' | 'clip' | 'raw' | 'organize' | 'quality' | 'ocr' | 'merge' | 'film'
+type Kind = 'scan' | 'faces' | 'dups' | 'backup' | 'colors' | 'rotate' | 'export' | 'gallery' | 'pdf' | 'gif' | 'import' | 'check' | 'refresh' | 'sidecar' | 'paste' | 'calendar' | 'clip' | 'raw' | 'organize' | 'quality' | 'ocr' | 'merge' | 'film' | 'diskops'
 type Job = {
   kind: Kind
   done: number
@@ -47,6 +47,7 @@ const META: Record<Kind, { title: string; unit: [string, string, string]; Icon: 
   sidecar: { title: 'Zapis metadanych do plików XMP', unit: PHOTOS, Icon: Save },
   paste: { title: 'Wklejanie edycji do zdjęć', unit: PHOTOS, Icon: Wand2 },
   film: { title: 'Nagrywanie filmu ze zdjęć', unit: PHOTOS, Icon: Download },
+  diskops: { title: 'Przenoszenie katalogów z weryfikacją', unit: ['katalog', 'katalogi', 'katalogów'], Icon: Save },
   merge: { title: 'Łączenie zdjęć', unit: PHOTOS, Icon: Images },
   ocr: { title: 'Rozpoznawanie tekstu na zdjęciach', unit: PHOTOS, Icon: Search },
   quality: { title: 'Ocena jakości zdjęć', unit: PHOTOS, Icon: Images },
@@ -130,8 +131,8 @@ function Card({ job, min, compact, onMin, onStop, onResume }: { job: Job; min: b
         <button className="ico pd-btn" aria-label={min ? 'Rozwiń okno postępu' : 'Zwiń okno postępu'} title={min ? 'Rozwiń' : 'Zwiń'} onClick={onMin}>{min ? '▴' : '▾'}</button>
       </div>
 
-      <div className="pd-bar" aria-hidden>
-        <div className={`pd-fill${indeterminate && !job.finished && !job.stopping ? ' pd-indet' : ''}${halted || job.stopping ? ' pd-halted' : job.finished ? ' pd-done' : ''}`} style={{ width: indeterminate && !job.finished && !job.stopping ? '38%' : `${job.finished && !job.error && !halted ? 100 : pct}%` }} />
+      <div className="pd-bar comet-track" aria-hidden>
+        <div className={`comet${indeterminate && !job.finished && !job.stopping ? ' pd-indet' : ''}${halted || job.stopping ? ' pd-halted' : job.finished ? ' pd-done' : ''}`} style={{ width: indeterminate && !job.finished && !job.stopping ? '38%' : `${job.finished && !job.error && !halted ? 100 : pct}%` }} />
       </div>
 
       {!min && (
