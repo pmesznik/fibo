@@ -982,6 +982,24 @@ mod tests {
     }
 
     #[test]
+    fn copies_from_two_disks_go_to_new_nested_folder_on_third() {
+        let r = tmp("trzy");
+        let (a, b, c) = (r.join("A"), r.join("B"), r.join("C"));
+        let (sa, sb, k) = (a.join("album"), b.join("album2"), r.join("orig"));
+        mk(&sa);
+        mk(&sb);
+        mk(&k);
+        let dest = c.join("nowy/jeszcze/FIBO");
+        let env = T::new(DriveKind::Fixed);
+        let rep = run(&env, &Ctl::default(), &[mv(&sa, &k), mv(&sb, &k)], &opts(Some(&dest), After::Trash, false)).unwrap();
+        assert!(rep.results.iter().all(|x| x.status == "done"));
+        assert!(!sa.exists() && !sb.exists() && k.exists());
+        let h = tree_hash(&k, &Ctl::default(), |_| {}).unwrap();
+        assert_eq!(h, tree_hash(&dest.join("album"), &Ctl::default(), |_| {}).unwrap());
+        assert_eq!(h, tree_hash(&dest.join("album2"), &Ctl::default(), |_| {}).unwrap());
+    }
+
+    #[test]
     fn network_source_goes_to_quarantine_not_trash() {
         let r = tmp("quar");
         let (s, k, d) = (r.join("kopia"), r.join("orig"), r.join("cel"));
