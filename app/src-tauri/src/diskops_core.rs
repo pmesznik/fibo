@@ -220,9 +220,11 @@ pub fn tree_hash(dir: &Path, ctl: &Ctl, mut progress: impl FnMut(u64)) -> Result
 /// Zwraca sumę SHA-256. `progress(bajty, weryfikacja)`.
 pub fn copy_verified(src: &Path, dst: &Path, ctl: &Ctl, mut progress: impl FnMut(u64, bool)) -> Result<String, String> {
     let tmp = PathBuf::from(format!("{}.fibo-part", dst.display()));
+    let before = fs::metadata(src).map(|m| (m.len(), m.modified().ok())).map_err(|e| format!("nie można odczytać pliku: {e}"))?;
     let result = (|| {
         let mut r = File::open(src).map_err(|e| e.to_string())?;
-        let mut w = File::create(&tmp).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&tmp);
+        let mut w = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
         let mut h = Sha256::new();
         let mut buf = vec![0u8; CHUNK];
         loop {
@@ -238,6 +240,14 @@ pub fn copy_verified(src: &Path, dst: &Path, ctl: &Ctl, mut progress: impl FnMut
         w.flush().map_err(|e| e.to_string())?;
         w.sync_all().map_err(|e| e.to_string())?;
         drop(w);
+        // Oryginał nie mógł się zmienić w trakcie kopiowania, a rozmiar kopii musi się zgadzać (dysk wirtualny mógłby zgłosić inny).
+        let after = fs::metadata(src).map(|m| (m.len(), m.modified().ok())).map_err(|e| e.to_string())?;
+        if after != before {
+            return Err("suma kontrolna nieaktualna: plik został zmieniony w trakcie kopiowania".into());
+        }
+        if fs::metadata(&tmp).map_err(|e| e.to_string())?.len() != before.0 {
+            return Err("suma kontrolna: rozmiar kopii różni się od oryginału".into());
+        }
         fs::rename(&tmp, dst).map_err(|e| e.to_string())?;
         let want = hex(&h.finalize());
         let got = hash_file(dst, ctl, |n| progress(n, true))?;

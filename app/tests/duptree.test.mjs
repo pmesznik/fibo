@@ -242,3 +242,35 @@ test('losowo: łączenie wszystkich podpowiedzi naraz zostawia kopię każdego z
     for (const [, keep] of m) assert.ok(!m.has(keep))
   }
 })
+
+test('trzy identyczne foldery: z każdej grupy zostaje dokładnie jedno zdjęcie, a oba pozostałe foldery są kopiami', () => {
+  id = 0
+  const x = copies(['H:\\Foto\\Lato', 'H:\\Kopia\\Lato', 'H:\\Stare\\Lato'], 4)
+  const marks = d.planMarks(x.groups, x.photos, [], d.copyRelations(x.groups, x.photos))
+  for (const g of x.groups) {
+    const left = g.ids.filter((i) => !marks.has(i))
+    assert.equal(left.length, 1, 'zostaje jedno zdjęcie z grupy')
+    assert.ok(g.ids.every((i) => !marks.has(i) || left.includes(marks.get(i))), 'wskazana kopia, która zostaje, sama nie jest zaznaczona')
+  }
+})
+
+test('ten sam folder zapisany inaczej (wielkość liter, ukośniki) nie kasuje ostatniej kopii', () => {
+  id = 0
+  const a = photo('D:\\Foto\\Rok', 'a.jpg'), b = { ...photo('d:/foto/rok', 'a.jpg') }
+  const groups = [{ kind: 'exact', ids: [a.id, b.id] }]
+  const marks = d.planMarks(groups, [a, b], [], d.copyRelations(groups, [a, b]))
+  assert.ok(marks.size <= 1, 'co najwyżej jedno zdjęcie zaznaczone')
+  assert.ok(![...marks.keys()].some((k) => marks.has(marks.get(k))), 'zostaje niezaznaczone')
+  assert.ok(d.isInside('d:/foto/rok/x', 'D:\\Foto\\Rok'))
+})
+
+test('folder zagnieżdżony w oryginale i oba foldery chronione: z chronionych nic nie jest zaznaczane', () => {
+  id = 0
+  const x = copies(['K:\\Foto\\2019', 'K:\\Foto\\2019\\Kopia'], 3)
+  const marks = d.planMarks(x.groups, x.photos, [], d.copyRelations(x.groups, x.photos))
+  for (const g of x.groups) assert.equal(g.ids.filter((i) => !marks.has(i)).length, 1)
+  id = 0
+  const y = copies(['L:\\A', 'L:\\B'], 3)
+  const none = d.planMarks(y.groups, y.photos, ['L:\\A', 'L:\\B'], d.copyRelations(y.groups, y.photos, ['L:\\A', 'L:\\B']))
+  assert.equal(none.size, 0, 'oba foldery chronione: nic nie jest zaznaczane')
+})

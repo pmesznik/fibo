@@ -151,6 +151,13 @@ export type DupTrashReport = { trashed: number; skipped: { path: string; reason:
 /** Przenosi duplikaty do Kosza: każda para (usuń `id`, zostaje `keep`) jest sprawdzana jeszcze raz w programie przed usunięciem. */
 export const trashDuplicates = (items: { id: number; keep: number }[], allowSimilar: boolean, confirm?: string) =>
   invoke<DupTrashReport>('trash_duplicates', { items, allowSimilar, confirm })
+export type DupMoveReport = { moved: number; bytes: number; skipped: { path: string; reason: string }[]; log: string }
+/**
+ * Przenosi duplikaty na inny dysk: kopia do `dest`, sprawdzenie SHA-256 zapisanego pliku i dopiero potem usunięcie oryginału.
+ * `allowDownload`: zgoda na pobranie plików „tylko w chmurze” (OneDrive, Dropbox, Dysk Google, pCloud).
+ */
+export const moveDuplicates = (items: { id: number; keep: number }[], dest: string, allowSimilar: boolean, allowDownload: boolean, confirm?: string) =>
+  invoke<DupMoveReport>('move_duplicates', { items, dest, allowSimilar, allowDownload, confirm })
 export const trashPhotos = (ids: number[], confirm?: string) => invoke<number>('trash_photos', { ids, confirm })
 export const hidePhotos = (ids: number[]) => invoke<number>('hide_photos', { ids })
 export const hiddenCount = () => invoke<number>('hidden_count')
