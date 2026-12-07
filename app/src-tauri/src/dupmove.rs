@@ -85,6 +85,12 @@ fn unique(p: &Path) -> PathBuf {
 /// Kopiuje plik do `dst` przez plik tymczasowy i sprawdza zapis sumą SHA-256 odczytaną z dysku docelowego. Zwraca sumę.
 /// Przy każdym błędzie plik tymczasowy jest usuwany, a `dst` nie powstaje.
 pub fn copy_verified(src: &Path, dst: &Path) -> Result<String, String> {
+    copy_verified_hook(src, dst, &|_| {})
+}
+
+/// Jak `copy_verified`; `after_write` jest wołane po zapisie pliku tymczasowego, a przed jego sprawdzeniem (w testach psuje kopię).
+pub fn copy_verified_hook(src: &Path, dst: &Path, after_write: &dyn Fn(&Path)) -> Result<String, String> {
+    let before = fs::metadata(src).map(|m| (m.len(), m.modified().ok())).map_err(|e| format!("nie można odczytać pliku: {e}"))?;
     let part = dst.with_file_name(format!("{}.{PART_EXT}", dst.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
     let run = || -> Result<String, String> {
         if let Some(dir) = dst.parent() {
@@ -104,8 +110,14 @@ pub fn copy_verified(src: &Path, dst: &Path) -> Result<String, String> {
         }
         out.sync_all().map_err(|e| format!("błąd zapisu: {e}"))?;
         drop(out);
+        after_write(&part);
         let want = hex(&h.finalize());
         let got = sha256_file(&part).map_err(|e| format!("nie udało się sprawdzić kopii: {e}"))?;
+        // Oryginał nie mógł się zmienić w trakcie kopiowania (inaczej kopia byłaby nieaktualna, a oryginał usuwany).
+        let after = fs::metadata(src).map(|m| (m.len(), m.modified().ok())).map_err(|e| e.to_string())?;
+        if after != before {
+            return Err("plik został zmieniony w trakcie kopiowania".into());
+        }
         if got != want {
             return Err("suma SHA-256 kopii różni się od oryginału".into());
         }
@@ -259,7 +271,9 @@ pub fn move_duplicates_core(
     }
     progress(total, total);
     // Oryginały znikają dopiero po sprawdzeniu wszystkich kopii.
-    report.moved = crate::trash_photos_core(state, done_ids, Some(crate::TRASH_CONFIRM_WORD.into()), del)?;
+    // Gdyby usunięcie oryginału się nie udało, kopie na dysku docelowym już są sprawdzone, więc nic nie ginie.
+    report.moved = crate::trash_photos_core(state, done_ids, Some(crate::TRASH_CONFIRM_WORD.into()), del)
+        .map_err(|e| format!("Kopie na dysku docelowym są gotowe i sprawdzone, ale nie udało się usunąć oryginału: {e}. Nic nie zginęło; uruchom przenoszenie jeszcze raz."))?;
     Ok(report)
 }
 
@@ -313,5 +327,28 @@ mod tests {
         assert!(copy_verified(&dir.join("brak.jpg"), &dir.join("x/b.jpg")).is_err());
         assert!(!dir.join("x/b.jpg").exists() && !dir.join("x/b.jpg.fibo-part").exists());
         assert_eq!(unique(&dir.join("a.jpg")), dir.join("a (2).jpg"));
+    }
+
+    #[test]
+    fn corrupted_or_changed_copy_is_rejected_and_cleaned_up() {
+        let dir = std::env::temp_dir().join("mz-dupmove-bad");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..2_000_000u32).map(|i| (i % 249) as u8).collect();
+        fs::write(dir.join("a.jpg"), &data).unwrap();
+        // Jeden bajt zmieniony w środku pliku docelowego (ten sam rozmiar): sama kontrola rozmiaru by tego nie wykryła.
+        let flip = |p: &Path| { let mut v = fs::read(p).unwrap(); v[1_000_000] ^= 1; fs::write(p, v).unwrap(); };
+        let e = copy_verified_hook(&dir.join("a.jpg"), &dir.join("o/a.jpg"), &flip).unwrap_err();
+        assert!(e.contains("SHA-256"), "{e}");
+        assert!(!dir.join("o/a.jpg").exists() && !dir.join("o/a.jpg.fibo-part").exists());
+        // Ucięta kopia (np. koniec miejsca albo zerwane połączenie).
+        let cut = |p: &Path| { let v = fs::read(p).unwrap(); fs::write(p, &v[..v.len() / 2]).unwrap(); };
+        assert!(copy_verified_hook(&dir.join("a.jpg"), &dir.join("o/b.jpg"), &cut).is_err());
+        assert!(!dir.join("o/b.jpg").exists() && !dir.join("o/b.jpg.fibo-part").exists());
+        // Oryginał zmieniony w trakcie kopiowania.
+        let touch = |_: &Path| { let mut v = data.clone(); v.push(1); fs::write(dir.join("a.jpg"), v).unwrap(); };
+        let e = copy_verified_hook(&dir.join("a.jpg"), &dir.join("o/c.jpg"), &touch).unwrap_err();
+        assert!(e.contains("zmieniony"), "{e}");
+        assert!(!dir.join("o/c.jpg").exists() && dir.join("a.jpg").exists());
     }
 }

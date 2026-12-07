@@ -3699,6 +3699,72 @@ mod tests {
     }
 
     #[test]
+    fn move_scenarios_never_lose_a_file() {
+        use dups::DupDelete;
+        let dir = std::env::temp_dir().join("mz-dups-move2");
+        let state = test_state(&dir);
+        let (a, b, cel) = (dir.join("A"), dir.join("B"), dir.join("Dysk2"));
+        for d in [&a, &b, &cel] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let img = |v: u8| { let mut i = image::RgbImage::new(8, 8); i.put_pixel(1, 1, image::Rgb([v, v, v])); i };
+        for (n, v) in [("1", 10u8), ("2", 40), ("3", 70), ("4", 100)] {
+            img(v).save(a.join(format!("a{n}.jpg"))).unwrap();
+            fs::copy(a.join(format!("a{n}.jpg")), b.join(format!("b{n}.jpg"))).unwrap();
+        }
+        for d in [&a, &b] {
+            scan_blocking(&state, d.to_str().unwrap(), &|_| {}).unwrap();
+        }
+        let id = |n: &str| photo_id(&state, n);
+        let pair = |n: &str| DupDelete { id: id(&format!("a{n}.jpg")), keep: id(&format!("b{n}.jpg")) };
+        let fake = |p: &str| fs::remove_file(p).map_err(|e| e.to_string());
+        let plenty = |_: &Path| Some(u64::MAX);
+        let local = |_: &Path| false;
+        let run = |items: &[DupDelete], dest: &Path| dupmove::move_duplicates_core(&state, items, dest, false, false, None, &plenty, &local, &fake, None, &|_, _| {});
+        let on_b = |n: &str| b.join(format!("b{n}.jpg")).exists();
+
+        // Kolizja nazw: w miejscu docelowym leży INNY plik o tej nazwie: nie jest nadpisany, kopia dostaje nową nazwę.
+        let target = dupmove::dest_for(&cel, &a.join("a1.jpg"));
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"cudzy plik").unwrap();
+        let r = run(&[pair("1")], &cel).unwrap();
+        assert_eq!((r.moved, r.skipped.len()), (1, 0));
+        assert_eq!(fs::read(&target).unwrap(), b"cudzy plik", "istniejący plik nietknięty");
+        assert!(target.with_file_name("a1 (2).jpg").is_file() && !a.join("a1.jpg").exists() && on_b("1"));
+
+        // Wznowienie po przerwaniu: kopia już leży w celu (poprzedni przebieg padł przed usunięciem oryginału), plik tymczasowy zostaje po awarii.
+        let t2 = dupmove::dest_for(&cel, &a.join("a2.jpg"));
+        fs::create_dir_all(t2.parent().unwrap()).unwrap();
+        fs::copy(a.join("a2.jpg"), &t2).unwrap();
+        fs::write(t2.with_file_name("a2.jpg.fibo-part"), b"resztki").unwrap();
+        let r = run(&[pair("2")], &cel).unwrap();
+        assert_eq!(r.moved, 1);
+        assert!(!a.join("a2.jpg").exists() && t2.is_file() && !t2.with_file_name("a2 (2).jpg").exists(), "identyczny plik uznany za już przeniesiony");
+
+        // Odłączony dysk / niemożliwa ścieżka: w miejscu folderu leży plik. Oryginał zostaje, zdjęcie zostaje w bibliotece.
+        let blocked = dupmove::dest_for(&cel, &a.join("a3.jpg"));
+        fs::create_dir_all(blocked.parent().unwrap().parent().unwrap()).unwrap();
+        let _ = fs::remove_dir_all(blocked.parent().unwrap());
+        fs::write(blocked.parent().unwrap(), b"to jest plik, nie folder").unwrap();
+        let r = run(&[pair("3")], &cel).unwrap();
+        assert_eq!((r.moved, r.skipped.len()), (0, 1));
+        assert!(a.join("a3.jpg").exists() && on_b("3"));
+        assert_eq!(state.db.lock().unwrap().query_row("SELECT COUNT(*) FROM photos WHERE name = 'a3.jpg'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+
+        // Zablokowany folder źródłowy: nie ruszamy.
+        state.db.lock().unwrap().execute("INSERT INTO locked_folders (path) VALUES (?1)", [a.to_string_lossy()]).unwrap();
+        let r = run(&[pair("4")], &cel).unwrap();
+        assert_eq!((r.moved, r.skipped.len()), (0, 1));
+        assert!(a.join("a4.jpg").exists());
+        // Kopia, która miała zostać, zniknęła: nie przenosimy (ostatnia kopia zostaje na miejscu).
+        state.db.lock().unwrap().execute("DELETE FROM locked_folders", []).unwrap();
+        fs::remove_file(b.join("b4.jpg")).unwrap();
+        let r = run(&[pair("4")], &cel).unwrap();
+        assert_eq!((r.moved, r.skipped.len()), (0, 1));
+        assert!(a.join("a4.jpg").exists());
+    }
+
+    #[test]
     fn hiding_and_safe_deletion() {
         let dir = std::env::temp_dir().join("mz-delete-test");
         let state = test_state(&dir);
