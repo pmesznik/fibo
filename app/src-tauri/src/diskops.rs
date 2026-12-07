@@ -29,51 +29,34 @@ pub struct DriveInfo {
     pub free: u64,
 }
 
-#[cfg(windows)]
+/// Informacje o dyskach bez kodu `unsafe` (zasada projektu: unsafe tylko w secure.rs): rozmiary przez fs2, rodzaj dysku przez sysinfo.
 mod sys {
     use super::DriveKind;
     use std::path::Path;
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
 
-    fn wide(p: &Path) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-    }
+    /// Dysk sieciowy to ścieżka UNC albo litera, której nie ma na liście dysków lokalnych. Nieznany rodzaj traktujemy jak „nie stały”,
+    /// czyli bez Kosza: oryginał po przeniesieniu trafia wtedy do folderu kwarantanny, a nie do Kosza.
     pub fn kind(root: &Path) -> DriveKind {
-        // 2 wymienny, 3 stały, 4 sieciowy (także udziały UNC).
-        match unsafe { GetDriveTypeW(wide(root).as_ptr()) } {
-            2 => DriveKind::Removable,
-            4 => DriveKind::Network,
-            _ => DriveKind::Fixed,
+        let r = root.to_string_lossy();
+        if r.starts_with("\\\\") && !r.starts_with("\\\\?\\") {
+            return DriveKind::Network;
+        }
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let want = r.trim_end_matches(['\\', '/']).to_lowercase();
+        match disks.list().iter().find(|d| d.mount_point().to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase() == want) {
+            Some(d) if d.is_removable() => DriveKind::Removable,
+            Some(_) => DriveKind::Fixed,
+            None => DriveKind::Network,
         }
     }
     pub fn space(root: &Path) -> Option<(u64, u64)> {
-        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-        let ok = unsafe { GetDiskFreeSpaceExW(wide(root).as_ptr(), &mut avail, &mut total, &mut free) };
-        (ok != 0).then_some((total, avail))
+        Some((fs2::total_space(root).ok()?, fs2::available_space(root).ok()?))
     }
     pub fn letters() -> Vec<String> {
-        let mask = unsafe { GetLogicalDrives() };
-        (0..26).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i as u8) as char)).collect()
-    }
-}
-
-#[cfg(not(windows))]
-mod sys {
-    use super::DriveKind;
-    use std::path::Path;
-    pub fn kind(_: &Path) -> DriveKind {
-        DriveKind::Fixed
-    }
-    /// Tylko do prac deweloperskich poza Windows.
-    pub fn space(p: &Path) -> Option<(u64, u64)> {
-        let out = std::process::Command::new("df").args(["-Pk"]).arg(p).output().ok()?;
-        let line = String::from_utf8_lossy(&out.stdout).lines().nth(1)?.to_string();
-        let f: Vec<&str> = line.split_whitespace().collect();
-        Some((f.get(1)?.parse::<u64>().ok()? * 1024, f.get(3)?.parse::<u64>().ok()? * 1024))
-    }
-    pub fn letters() -> Vec<String> {
-        Vec::new()
+        if !cfg!(windows) {
+            return Vec::new();
+        }
+        (b'A'..=b'Z').map(|c| format!("{}:\\", c as char)).filter(|r| Path::new(r).exists()).collect()
     }
 }
 

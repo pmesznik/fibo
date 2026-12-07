@@ -281,10 +281,10 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
           <div className="sec"><h3>Miejsce docelowe</h3>
             <div className="opts">
               <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Dysk docelowy</label>
-                <select value={destRoot ?? ''} onChange={(e) => { setDestRoot(e.target.value); setDestDir(`${e.target.value}FIBO_Duplikaty`) }} style={{ width: '100%', minHeight: 44, borderRadius: 14 }}>
+                <select aria-label="Dysk docelowy" value={destRoot ?? ''} onChange={(e) => { setDestRoot(e.target.value); setDestDir(`${e.target.value}FIBO_Duplikaty`) }} style={{ width: '100%', minHeight: 44, borderRadius: 14 }}>
                   {driveList.filter((d) => !src || !sameRoot(d.root, src)).map((d) => <option key={d.root} value={d.root}>{d.root} ({kindLabel(d.kind)}){d.total ? `, wolne ${fmtB(d.free)}` : ''}</option>)}
                 </select></div>
-              <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Folder docelowy</label><input className="dir" type="text" value={destDir} onChange={(e) => setDestDir(e.target.value)} /></div>
+              <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Folder docelowy</label><input className="dir" aria-label="Folder docelowy" type="text" value={destDir} onChange={(e) => setDestDir(e.target.value)} /></div>
             </div>
             {sp && <div className={`verdict ${sp.level}`} style={{ marginTop: 12 }}><span style={{ fontSize: 26 }}>{sp.level === 'ok' ? '✓' : sp.level === 'warn' ? '!' : '✗'}</span>
               <div style={{ flex: 1 }}><b>{sp.level === 'ok' ? 'Miejsca wystarczy.' : sp.level === 'warn' ? 'Zmieści się, ale zapas jest mały.' : 'Nie ma wystarczająco miejsca.'}</b><div className="muted">Potrzeba {fmtB(sp.need)} · wolne {fmtB(sp.free)} · rezerwa {fmtB(sp.margin)}</div></div>
@@ -310,7 +310,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
         <div className="sec"><h3>Tryb próbny (symulacja)</h3><p className="muted" style={{ margin: '0 0 10px' }}>Przechodzi przez cały plan bez kopiowania i bez usuwania. Wynik trafia do dziennika.</p>
           <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}><button className="tonal" disabled={dry.busy || hasErr} onClick={runDry}>{dry.busy ? 'Symuluję…' : 'Uruchom tryb próbny'}</button>
             {dry.report && <span className="chip ok"><Check size={14} /> Próba zakończona: {dry.report.results.length} katalogów, {fmt(dry.report.results.reduce((n, r) => n + r.files, 0))} plików, {fmtB(dry.report.bytesDone)}, 0 błędów</span>}</div></div>
-        {action === 'delete' && <div className="sec" style={{ borderColor: 'var(--err)' }}><h3 style={{ color: 'var(--err)' }}>Potwierdź trwałe usunięcie</h3><p className="muted" style={{ margin: '0 0 8px' }}>Przed usunięciem FIBO porówna zawartość z kopią, która zostaje. Wpisz słowo <b>USUŃ</b>. Tego nie da się cofnąć.</p><input className="dir" style={{ maxWidth: 240 }} type="text" value={word} onChange={(e) => setWord(e.target.value)} placeholder="USUŃ" /></div>}
+        {action === 'delete' && <div className="sec" style={{ borderColor: 'var(--err)' }}><h3 style={{ color: 'var(--err)' }}>Potwierdź trwałe usunięcie</h3><p className="muted" style={{ margin: '0 0 8px' }}>Przed usunięciem FIBO porówna zawartość z kopią, która zostaje. Wpisz słowo <b>USUŃ</b>. Tego nie da się cofnąć.</p><input className="dir" aria-label="Słowo potwierdzające usunięcie" style={{ maxWidth: 240 }} type="text" value={word} onChange={(e) => setWord(e.target.value)} placeholder="USUŃ" /></div>}
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
           <button className="hook" disabled={hasErr || needWord || !plan} onClick={start}>{action === 'move' ? 'Rozpocznij przenoszenie z weryfikacją' : action === 'trash' ? 'Przenieś do Kosza' : 'Usuń trwale'}</button>
         </div>
