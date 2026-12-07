@@ -1,6 +1,6 @@
 [package]
 name = "fibo"
-version = "0.4.82"
+version = "0.4.83"
 edition = "2021"
 license = "GPL-2.0-or-later"
 
@@ -30,6 +30,9 @@ tract-onnx = "0.23"
 # Szybkie dekodowanie JPEG ze zmniejszaniem w trakcie (bez wielowątkowości w środku: wątki daje analiza zdjęć).
 jpeg-decoder = { version = "0.3", default-features = false }
 sha2 = "0.10"
+# Porządki na dysku: wolne miejsce (fs2) i rodzaj dysku (sysinfo, tylko lista dysków, bez funkcji sieciowych). Bez unsafe w naszym kodzie.
+fs2 = "0.4"
+sysinfo = { version = "0.33", default-features = false, features = ["disk"] }
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 psd = "0.3.5"
 heic-decoder = "0.1.1"
