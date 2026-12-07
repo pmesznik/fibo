@@ -30,6 +30,31 @@ const rootOf = (p: string) => /^[A-Za-z]:/.test(p) ? p.slice(0, 2).toUpperCase()
 const kindLabel = (k: DriveInfo['kind']) => k === 'network' ? 'sieć lokalna' : k === 'removable' ? 'zewnętrzny' : 'lokalny'
 const sameRoot = (a: string, b: string) => rootOf(a).toLowerCase() === rootOf(b).toLowerCase()
 
+/** Mały wykres obszarowy z historii wartości (np. wolne miejsce w czasie). */
+function Area({ data, color = '#6d5bf0', label }: { data: number[]; color?: string; label: string }) {
+  if (data.length < 2) return <div style={{ height: 44 }} />
+  const mn = Math.min(...data), mx = Math.max(...data), span = Math.max(1, mx - mn)
+  const pts = data.map((v, i) => [i / (data.length - 1) * 300, 40 - (v - mn) / span * 34] as const)
+  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join('')
+  return (
+    <svg viewBox="0 0 300 44" width="100%" height="44" role="img" aria-label={label} preserveAspectRatio="none">
+      <path d={`${line}L300 44L0 44Z`} fill={color} opacity=".25" /><path d={line} fill="none" stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" />
+    </svg>
+  )
+}
+
+/** Pierścień z udziałami (np. gotowe, nie wykonano, pominięto). */
+function Donut({ parts, label }: { parts: { v: number; c: string }[]; label: string }) {
+  const sum = parts.reduce((n, p) => n + p.v, 0) || 1
+  let off = 0
+  return (
+    <svg viewBox="0 0 120 120" width="150" height="150" role="img" aria-label={label}>
+      <circle cx="60" cy="60" r="46" fill="none" stroke="color-mix(in srgb,var(--muted) 22%,transparent)" strokeWidth="14" />
+      {parts.map((p, i) => { const len = p.v / sum * 289; const el = <circle key={i} cx="60" cy="60" r="46" fill="none" stroke={p.c} strokeWidth="14" strokeDasharray={`${len} 289`} strokeDashoffset={-off} transform="rotate(-90 60 60)" />; off += len; return el })}
+    </svg>
+  )
+}
+
 export function DiskCleanup({ all, locked, say, onChanged }: {
   all: Photo[]
   locked: string[]
@@ -54,6 +79,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
   const [dry, setDry] = useState<{ busy: boolean; report: DiskReport | null }>({ busy: false, report: null })
   const [ev, setEv] = useState<DiskEvent | null>(null)
   const [hist, setHist] = useState<number[]>([])
+  const [freeHist, setFreeHist] = useState<{ src: number[]; dst: number[] }>({ src: [], dst: [] })
   const [log, setLog] = useState<string[]>([])
   const [paused, setPaused] = useState(false)
   const [report, setReport] = useState<DiskReport | null>(null)
@@ -77,6 +103,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
     const b = listen<DiskEvent>('diskops-progress', (e) => {
       const p = e.payload
       setEv(p)
+      setFreeHist((h) => ({ src: [...h.src.slice(-69), p.freed], dst: [...h.dst.slice(-69), -p.copied] }))
       if (p.phase !== 'done') setHist((h) => [...h.slice(-69), p.phase === 'offline' ? 0 : p.rate / 1e6])
       if (p.phase !== lastPhase.current || p.phase === 'copy') {
         if (p.phase !== lastPhase.current) {
@@ -180,7 +207,7 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
     try { await diskopsStart(ops(), options(true)) } catch (e) { dryRef.current = false; setDry({ busy: false, report: null }); say(`${e}`, 'err') }
   }
   const start = async () => {
-    setEv(null); setHist([]); setLog([]); setPaused(false); setReport(null); lastPhase.current = ''
+    setEv(null); setHist([]); setFreeHist({ src: [], dst: [] }); setLog([]); setPaused(false); setReport(null); lastPhase.current = ''
     setStartedAt(Date.now()); setElapsed(0)
     try { setJournal(await diskopsStart(ops(), options(false))); setStep(5) } catch (e) { say(`${e}`, 'err') }
   }
@@ -366,8 +393,8 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
                 {pts.length > 1 && <><path d={`${line}L${pts[pts.length - 1][0]} 120L${pts[0][0]} 120Z`} fill="#6d5bf0" opacity=".3" /><path d={line} fill="none" stroke="#ffb627" strokeWidth="2.4" strokeLinejoin="round" /></>}
               </svg></div>
             <div className="sec"><h3>Wolne miejsce na dyskach</h3><div className="grid" style={{ gap: 10 }}>
-              {srcDrive && srcDrive.total > 0 && <div className="kpi"><small>Źródło · {srcDrive.root}</small><div className="bar tall" style={{ margin: '8px 0 6px', background: '#2a2766' }}><span style={{ width: `${(srcDrive.total - sfree) / srcDrive.total * 100}%`, background: 'var(--accent)' }} /></div><b>{fmtB(sfree)}</b> <em>wolne{ev?.freed ? ` (+${fmtB(ev.freed)})` : ''}</em></div>}
-              {action === 'move' && destDrive && destDrive.total > 0 && <div className="kpi"><small>Cel · {destDrive.root}</small><div className="bar tall" style={{ margin: '8px 0 6px', background: '#2a2766' }}><span style={{ width: `${(destDrive.total - dfree) / destDrive.total * 100}%`, background: 'var(--accent)' }} /></div><b>{fmtB(dfree)}</b> <em>wolne (−{fmtB(copied)})</em></div>}
+              {srcDrive && srcDrive.total > 0 && <div className="kpi"><small>Źródło · {srcDrive.root}</small><div className="bar tall" style={{ margin: '8px 0 6px', background: '#2a2766' }}><span style={{ width: `${(srcDrive.total - sfree) / srcDrive.total * 100}%`, background: 'var(--accent)' }} /></div><b>{fmtB(sfree)}</b> <em>wolne{ev?.freed ? ` (+${fmtB(ev.freed)})` : ''}</em><Area data={freeHist.src} color="#4cc38a" label="Wolne miejsce na dysku źródłowym w czasie" /></div>}
+              {action === 'move' && destDrive && destDrive.total > 0 && <div className="kpi"><small>Cel · {destDrive.root}</small><div className="bar tall" style={{ margin: '8px 0 6px', background: '#2a2766' }}><span style={{ width: `${(destDrive.total - dfree) / destDrive.total * 100}%`, background: 'var(--accent)' }} /></div><b>{fmtB(dfree)}</b> <em>wolne (−{fmtB(copied)})</em><Area data={freeHist.dst} color="#ffb627" label="Wolne miejsce na dysku docelowym w czasie" /></div>}
             </div></div>
           </div>
           <div className="cols">
@@ -396,6 +423,19 @@ export function DiskCleanup({ all, locked, say, onChanged }: {
       <div className="donebox"><span style={{ color: 'var(--ok)', fontSize: 38 }}>✓</span><div style={{ flex: 1 }}>
         <b style={{ fontSize: 18 }}>{report.dryRun ? 'Symulacja zakończona.' : action === 'move' ? `Przeniesiono ${fmtB(report.bytesDone)} z weryfikacją każdego pliku.` : action === 'trash' ? `${fmtB(report.bytesDone)} w Koszu Windows.` : `Usunięto trwale ${fmtB(report.bytesDone)}.`}</b>
         <div className="muted">Zwolniono {fmtB(report.freed)} na {src} · 0 B wysłano do internetu</div></div></div>
+      <div className="sec"><h3>Podsumowanie w wykresach</h3>
+        <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div style={{ textAlign: 'center' }}><Donut label="Udział katalogów: gotowe, nie wykonano, pominięto" parts={[
+            { v: report.results.filter((r) => r.status === 'done').reduce((n, r) => n + r.bytes, 0), c: 'var(--ok)' },
+            { v: report.results.filter((r) => r.status === 'failed').reduce((n, r) => n + r.bytes, 0), c: 'var(--err)' },
+            { v: report.results.filter((r) => r.status === 'skipped').reduce((n, r) => n + r.bytes, 0), c: 'var(--warn)' }]} />
+            <div className="lg" style={{ justifyContent: 'center' }}><span><i style={{ background: 'var(--ok)' }} />gotowe</span><span><i style={{ background: 'var(--err)' }} />nie wykonano</span><span><i style={{ background: 'var(--warn)' }} />pominięto</span></div></div>
+          <div style={{ flex: '1 1 320px' }}>
+            {report.results.map((r) => { const mx = Math.max(1, ...report.results.map((x) => x.bytes)); return (
+              <div key={r.source} style={{ margin: '6px 0' }}><div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}><span className="mono">{leafOf(r.source)}</span><span className="muted">{fmtB(r.bytes)}</span></div>
+                <div className="bar"><span style={{ width: `${r.bytes / mx * 100}%`, background: r.status === 'done' ? 'var(--ok)' : r.status === 'failed' ? 'var(--err)' : 'var(--warn)' }} /></div></div>) })}
+          </div>
+        </div></div>
       <div className="sec"><h3>Wyniki katalogów</h3><table><thead><tr><th>Katalog</th><th>Wynik</th><th className="n">Rozmiar</th></tr></thead><tbody>
         {report.results.map((r) => <tr key={r.source}><td className="mono">{r.source}{r.dest ? <><br /><span className="muted">→ {r.dest}</span></> : null}</td><td><span className={`chip sm ${r.status === 'done' ? 'ok' : r.status === 'failed' ? 'err' : 'warn'}`}>{r.status === 'done' ? 'gotowe' : r.status === 'failed' ? 'nie wykonano' : 'pominięto'}</span> <span className="muted">{r.message}</span></td><td className="n">{fmtB(r.bytes)}</td></tr>)}
       </tbody></table>
