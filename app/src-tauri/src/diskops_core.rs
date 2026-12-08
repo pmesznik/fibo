@@ -730,9 +730,14 @@ fn move_tree(env: &dyn Env, ctl: &Ctl, src: &Path, dest: &Path, files: &[FileEnt
 /// Zwolnienie źródła po zweryfikowanym przeniesieniu: Kosz systemu (dysk lokalny) albo folder kwarantanny na tym samym dysku (bez Kosza).
 fn release(env: &dyn Env, src: &Path) -> Result<String, String> {
     if env.drive_kind(src) == DriveKind::Fixed {
-        env.trash(src)?;
-        jlog(env, serde_json::json!({"op": "zrodlo_do_kosza", "zrodlo": src.display().to_string()}));
-        return Ok("kopia zweryfikowana, oryginał w Koszu".into());
+        // Kosz Windows nie radzi sobie ze ścieżkami dłuższymi niż 260 znaków; wtedy oryginał trafia do kwarantanny (std::fs obsługuje długie ścieżki), nic nie ginie.
+        match env.trash(src) {
+            Ok(()) => {
+                jlog(env, serde_json::json!({"op": "zrodlo_do_kosza", "zrodlo": src.display().to_string()}));
+                return Ok("kopia zweryfikowana, oryginał w Koszu".into());
+            }
+            Err(e) => jlog(env, serde_json::json!({"op": "kosz_nieudany_kwarantanna", "zrodlo": src.display().to_string(), "blad": e})),
+        }
     }
     let q = volume_root(src).join(QUARANTINE);
     fs::create_dir_all(&q).map_err(|e| format!("kwarantanna: {e}"))?;
