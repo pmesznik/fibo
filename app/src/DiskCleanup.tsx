@@ -277,7 +277,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
               <div className={`stage ${found ? 'done' : !walking ? 'act' : ''}`}><span className="si">{found ? '✓' : 2}</span><div><b>Potwierdzanie sumami SHA-256</b><br /><small>Tylko katalogi, które wyglądają na kopie: czytamy ich pliki</small>{!walking && !found && <div className="comet-track" style={{ height: 8, margin: '8px 8px 0 0' }}><div className="comet" style={{ width: `${p}%` }} /></div>}</div></div>
             </div>
             {!found && <ScanPulse ev={scanEv} running />}
-            {scanEv?.current && !found && <p key={scanEv.current} className="muted mono scan-path" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{scanEv.current}</p>}
+            {scanEv?.current && !found && <p className="muted mono scan-path" title={scanEv.current} style={{ fontSize: 12 }}><bdi>{scanEv.current}</bdi></p>}
             {found && <><b>Gotowe: {groups.length} grup zduplikowanych katalogów.</b><div className="muted">Do odzyskania do {fmtB(reclaim)}, jeśli zostanie po jednej kopii.</div>
               <button className="primary" style={{ marginTop: 12, width: 'auto' }} onClick={() => setStep(3)}>Zobacz duplikaty</button></>}
           </div>
@@ -308,7 +308,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
             return (
               <div key={c.path} className={`copy ${sel.has(c.path) ? 'sel' : ''} ${keep ? 'keep' : ''}`}>
                 <button className="cb" aria-label={`Zaznacz ${leafOf(c.path)}`} disabled={keep || c.locked} onClick={() => toggle(g, c.path)}><Check size={18} /></button>
-                <div className="info"><div className="path"><span>{dirOf(c.path)}\</span>{leafOf(c.path)}</div>
+                <div className="info"><div className="path" title={c.path}><span className="pd"><bdi>{dirOf(c.path)}\</bdi></span><span className="pl">{leafOf(c.path)}</span></div>
                   <div className="facts"><span>{fmtB(c.bytes)}</span><span>{fmt(c.files)} plików</span>{c.locked && <span><Lock size={12} /> chroniony</span>}</div></div>
                 <div className="rt">{keep ? <span className="chip ok sm">Oryginał (zostaje)</span> : !c.locked && <button className="text" style={{ minHeight: 32, fontSize: 13 }} onClick={() => chooseKeeper(g, c.path)}>Ten zostaje</button>}</div>
               </div>
@@ -354,7 +354,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
         <div className="cols">
           <div className="sec"><h3>Co zostanie zrobione ({selected.length} katalogów)</h3>
             <table><thead><tr><th>Katalog</th><th>{action === 'move' ? 'Cel' : 'Działanie'}</th><th className="n">Rozmiar</th></tr></thead><tbody>
-              {selected.map((c) => <tr key={c.path}><td className="mono">{c.path}</td><td>{action === 'move' ? <span className="mono">{destDir}\{leafOf(c.path)}</span> : action === 'trash' ? 'Do Kosza' : <span style={{ color: 'var(--err)' }}>Usunięcie trwałe</span>}</td><td className="n"><b>{fmtB(c.bytes)}</b></td></tr>)}
+              {selected.map((c) => <tr key={c.path}><td className="mono" title={c.path}>{c.path}</td><td>{action === 'move' ? <span className="mono" title={`${destDir}\\${leafOf(c.path)}`}>{destDir}\{leafOf(c.path)}</span> : action === 'trash' ? 'Do Kosza' : <span style={{ color: 'var(--err)' }}>Usunięcie trwałe</span>}</td><td className="n"><b>{fmtB(c.bytes)}</b></td></tr>)}
             </tbody></table>
             {action === 'move' && <div className="opt" style={{ marginTop: 12 }}><div style={{ flex: 1 }}><b>Po weryfikacji, oryginały:</b><p>{noBin ? 'Dysk nie ma Kosza, więc oryginały trafią do folderu „_FIBO_do_usuniecia” na tym samym dysku. Miejsce zwolni się po ręcznym usunięciu go.' : 'Idą do Kosza Windows, skąd można je przywrócić.'}</p></div>
               <div className="seg"><button className={after === 'trash' ? 'on tr' : ''} onClick={() => setAfter('trash')}>{noBin ? 'Do kwarantanny' : 'Do Kosza'}</button><button className={after === 'keep' ? 'on' : ''} onClick={() => setAfter('keep')}>Zostaw</button></div></div>}
@@ -437,7 +437,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
                 const dn = ev ? i < cur || ev.phase === 'done' : false
                 const act = i === cur && !dn
                 return <div key={c.path} className={`qi ${act ? 'act' : ''} ${dn ? 'done' : ''}`}><span className="st">{dn ? '✓' : i + 1}</span>
-                  <div><div className="nm">{leafOf(c.path)}</div>
+                  <div><div className="nm" title={c.path}>{leafOf(c.path)}</div>
                     {action === 'move' ? <div className="ph"><span className={act && ev?.phase === 'copy' ? 'on' : dn || (act && ev?.phase !== 'copy') ? 'ok' : ''}>1 Kopiuję</span>›<span className={act && ev?.phase === 'verify' ? 'on' : dn || (act && ev?.phase === 'release') ? 'ok' : ''}>2 Weryfikuję SHA-256</span>›<span className={dn ? 'ok' : act && ev?.phase === 'release' ? 'on' : ''}>3 Zwalniam źródło</span></div> : <div className="ph"><span className={dn ? 'ok' : act ? 'on' : ''}>Porównanie z kopią → {action === 'trash' ? 'Kosz' : 'usunięcie'}</span></div>}
                   </div><div className="sz"><b style={{ color: 'var(--text)' }}>{dn ? 100 : act ? Math.round(pct) : 0}%</b><br />{fmtB(c.bytes)}</div></div>
               })}
