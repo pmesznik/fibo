@@ -1,7 +1,12 @@
 name: Build FIBO (Windows)
 
 on:
-  workflow_dispatch:        # ręczne uruchomienie z zakładki Actions (tylko artefakt)
+  workflow_dispatch:        # ręczne uruchomienie z zakładki Actions (domyślnie tylko artefakt)
+    inputs:
+      publish:
+        description: 'Opublikuj wydanie (tag vX.Y.Z z wersji w tauri.conf.json powstanie automatycznie)'
+        type: boolean
+        default: false
   push:
     tags: ['v*']            # tag vX.Y.Z buduje instalator i publikuje wydanie z aktualizacją
 
@@ -23,9 +28,14 @@ jobs:
         env:
           # Tu klucz służy tylko do sprawdzenia, czy istnieje; do podpisu trafia dopiero w osobnym kroku.
           HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$PUBLISH" == "true" && "$GITHUB_REF_NAME" != "main" ]]; then
+            echo "Wydanie z przycisku można opublikować tylko z gałęzi main"
+            exit 1
+          fi
           if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
             echo "Tag $GITHUB_REF_NAME nie zgadza się z wersją $VERSION w tauri.conf.json (uruchom: node scripts/bump-version.mjs X.Y.Z)"
             exit 1
@@ -84,20 +94,23 @@ jobs:
           if-no-files-found: error
 
       - name: Notatki wydania i latest.json (tylko dla tagów)
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || inputs.publish
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          NOTES=$(gh api -X POST "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body || true)
+          TAG="v${{ steps.ver.outputs.version }}"
+          NOTES=$(gh api -X POST "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="$TAG" --jq .body || true)
           export NOTES
           node scripts/make-latest-json.mjs "${{ github.repository }}" "src-tauri/target/release/bundle/nsis/latest.json"
 
       - name: Wydanie na GitHubie (tylko dla tagów)
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || inputs.publish
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
         with:
           name: FIBO ${{ steps.ver.outputs.version }}
+          tag_name: v${{ steps.ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
             app/src-tauri/target/release/bundle/nsis/FIBO_${{ steps.ver.outputs.version }}_x64-setup.exe
