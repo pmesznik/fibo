@@ -59,11 +59,13 @@ function Donut({ parts, label }: { parts: { v: number; c: string }[]; label: str
   )
 }
 
-export function DiskCleanup({ locked, say, onChanged }: {
+export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   locked: string[]
   say: (text: string, kind?: 'ok' | 'err') => void
   /** Wywoływane po zmianach na dysku, żeby biblioteka odświeżyła listę zdjęć. */
   onChanged: () => void
+  /** Informuje nawigację, że trwa skan lub przenoszenie (wskaźnik na karcie Porządków). */
+  onBusy?: (busy: boolean) => void
 }) {
   const [step, setStep] = useState<Step>(1)
   const [drives, setDrives] = useState<DriveInfo[]>([])
@@ -91,6 +93,8 @@ export function DiskCleanup({ locked, say, onChanged }: {
   const [elapsed, setElapsed] = useState(0)
   const dryRef = useRef(false)
   const lastPhase = useRef('')
+  const working = step === 5 || dry.busy || (step === 2 && found === null)
+  useEffect(() => { onBusy?.(working) }, [working, onBusy])
 
   useEffect(() => { diskopsDrives().then(setDrives).catch(() => setDrives([])) }, [])
   const driveList = useMemo<DriveInfo[]>(() => {

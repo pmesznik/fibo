@@ -557,3 +557,8 @@ table{width:100%;border-collapse:collapse;font-size:14px}
   .pulse.live .pulse-vis i:nth-child(odd) { transform: scaleY(.9) }
   .scan-path { animation: none }
 }
+
+/* Wskaźnik pracy na karcie Porządków, gdy skan lub przenoszenie trwa w tle. */
+#tabs button.working::before { content:''; position:absolute; top:5px; right:calc(50% - 20px); width:8px; height:8px; border-radius:50%; background:var(--hook); animation:tabpulse 1.2s ease-in-out infinite; }
+@keyframes tabpulse { 50% { opacity:.25; scale:.7; } }
+@media (prefers-reduced-motion: reduce) { #tabs button.working::before { animation:none; } }
