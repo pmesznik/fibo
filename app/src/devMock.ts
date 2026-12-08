@@ -190,6 +190,8 @@ function respond(cmd: string, args: Record<string, unknown> = {}): unknown | Pro
     case 'diskops_start': { mockCtl = 'run'; mockDiskRun(args.ops as { source: string }[]); return 'C:\\Users\\Ola\\AppData\\Roaming\\pl.local.menedzerzdjec\\dziennik\\duplikaty-2026-12-07.jsonl' }
     case 'diskops_control': mockCtl = args.cmd === 'pause' ? 'pause' : args.cmd === 'cancel' ? 'cancel' : 'run'; return null
     case 'diskops_running': return false
+    case 'diskops_state': return { scanning: false, scanEvent: null, scanDone: null, running: false, opEvent: null, opDone: null }
+    case 'diskops_ack': return null
     case 'diskops_scan': {
       let p = 0
       const t = setInterval(() => {

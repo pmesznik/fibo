@@ -18,6 +18,45 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static SCAN_CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static SCANNING: AtomicBool = AtomicBool::new(false);
 
+/// Ostatni stan skanu i operacji po stronie programu. Interfejs może zostać zbudowany od nowa (przeładowanie okna, powrót do zakładki),
+/// a skan i przenoszenie trwają dalej, więc po powrocie pytamy o ten stan zamiast liczyć na to, że widok pamięta sam.
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub scanning: bool,
+    pub scan_event: Option<core::ScanEvent>,
+    /// Wynik skanu, który nie został jeszcze odebrany przez interfejs.
+    pub scan_done: Option<Result<Vec<core::ScanGroup>, String>>,
+    pub running: bool,
+    pub op_event: Option<Event>,
+    pub op_done: Option<Result<Report, String>>,
+}
+static SNAP: Mutex<Snapshot> = Mutex::new(Snapshot { scanning: false, scan_event: None, scan_done: None, running: false, op_event: None, op_done: None });
+
+fn snap<R>(f: impl FnOnce(&mut Snapshot) -> R) -> R {
+    let mut g = SNAP.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut g)
+}
+
+#[tauri::command]
+pub fn diskops_state() -> Snapshot {
+    snap(|s| {
+        s.scanning = SCANNING.load(Ordering::SeqCst);
+        s.running = RUNNING.load(Ordering::SeqCst);
+        s.clone()
+    })
+}
+
+/// Interfejs odebrał wynik („scan” albo „op”): nie pokazujemy go drugi raz.
+#[tauri::command]
+pub fn diskops_ack(kind: String) {
+    snap(|s| match kind.as_str() {
+        "scan" => s.scan_done = None,
+        "op" => s.op_done = None,
+        _ => {}
+    })
+}
+
 fn ctl() -> Arc<Ctl> {
     CTL.get_or_init(|| Arc::new(Ctl::default())).clone()
 }
@@ -69,6 +108,7 @@ struct AppEnv {
 
 impl Env for AppEnv {
     fn emit(&self, e: &Event) {
+        snap(|s| s.op_event = Some(e.clone()));
         let _ = self.app.emit("diskops-progress", e);
         let mb = |b: u64| (b / 1_048_576) as usize;
         jobs::tick("diskops", mb(e.verified.min(e.total_bytes)), mb(e.total_bytes).max(1));
@@ -155,10 +195,12 @@ pub fn diskops_start(app: AppHandle, ops: Vec<Op>, options: Options) -> Result<S
     };
     let c = ctl();
     c.set(0);
+    snap(|s| { s.op_event = None; s.op_done = None; });
     let env = AppEnv { app: app.clone(), journal: Mutex::new(journal) };
     std::thread::spawn(move || {
         let _guard = jobs::Guard::new("diskops");
         let res: Result<Report, String> = core::run(&env, &c, &ops, &options);
+        snap(|s| s.op_done = Some(res.clone()));
         let _ = app.emit("diskops-done", &res);
         RUNNING.store(false, Ordering::SeqCst);
     });
@@ -196,11 +238,14 @@ pub fn diskops_scan(app: AppHandle, roots: Vec<String>) -> Result<(), String> {
     }
     let c = SCAN_CTL.get_or_init(|| Arc::new(Ctl::default())).clone();
     c.set(0);
+    snap(|s| { s.scan_event = None; s.scan_done = None; });
     std::thread::spawn(move || {
         let paths: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
         let res = core::scan_duplicates(&paths, &c, &|e| {
+            snap(|s| s.scan_event = Some(e.clone()));
             let _ = app.emit("diskops-scan-progress", e);
         });
+        snap(|s| s.scan_done = Some(res.clone()));
         let _ = app.emit("diskops-scan-done", &res);
         SCANNING.store(false, Ordering::SeqCst);
     });

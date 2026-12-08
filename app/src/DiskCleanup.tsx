@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { Check, FolderOpen, Lock, Pause, RefreshCw, ScanSearch, Trash2, X } from './FiboIcons'
 import {
-  diskopsControl, diskopsDrives, diskopsPlan, diskopsScan, diskopsScanCancel, diskopsStart, pickFolder, type ScanEvent, type ScanGroup, type DiskAction, type DiskEvent, type DiskOp, type DiskOptions, type DiskPlan, type DiskReport,
+  diskopsAck, diskopsControl, diskopsDrives, diskopsState, diskopsPlan, diskopsScan, diskopsScanCancel, diskopsStart, pickFolder, type ScanEvent, type ScanGroup, type DiskAction, type DiskEvent, type DiskOp, type DiskOptions, type DiskPlan, type DiskReport,
   type DriveInfo,
 } from './api'
 import { dirOf, isInside } from './dupTree'
@@ -93,6 +93,8 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   const [elapsed, setElapsed] = useState(0)
   const dryRef = useRef(false)
   const lastPhase = useRef('')
+  /** Zdarzenie z programu już dotarło: nowsze od odczytu stanu przy starcie widoku. */
+  const gotEvent = useRef(false)
   const working = step === 5 || dry.busy || (step === 2 && found === null)
   useEffect(() => { onBusy?.(working) }, [working, onBusy])
 
@@ -104,13 +106,16 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   const drive = (root: string | null) => driveList.find((d) => root && d.root.toLowerCase() === root.toLowerCase())
 
   useEffect(() => {
-    const a = listen<ScanEvent>('diskops-scan-progress', (e) => setScanEv(e.payload))
+    const a = listen<ScanEvent>('diskops-scan-progress', (e) => { gotEvent.current = true; setScanEv(e.payload) })
     const a2 = listen<{ Ok?: ScanGroup[]; Err?: string }>('diskops-scan-done', (e) => {
+      gotEvent.current = true
+      diskopsAck('scan').catch(() => {})
       if (e.payload.Ok) { setFound(e.payload.Ok); setScanEv((x) => x && { ...x, phase: 'done' }) }
       else { setFound(null); if (e.payload.Err !== 'przerwano') say(`Błąd szukania: ${e.payload.Err}`, 'err'); setStep(1) }
     })
     const b = listen<DiskEvent>('diskops-progress', (e) => {
       const p = e.payload
+      gotEvent.current = true
       setEv(p)
       setFreeHist((h) => ({ src: [...h.src.slice(-69), p.freed], dst: [...h.dst.slice(-69), -p.copied] }))
       if (p.phase !== 'done') setHist((h) => [...h.slice(-69), p.phase === 'offline' ? 0 : p.rate / 1e6])
@@ -126,13 +131,34 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     })
     const c = listen<Result>('diskops-done', (e) => {
       const r = e.payload
+      gotEvent.current = true
+      diskopsAck('op').catch(() => {})
       if (dryRef.current) { dryRef.current = false; setDry({ busy: false, report: r.Ok ?? null }); if (r.Err) say(r.Err, 'err'); return }
       if (r.Err) { say(`Operacja zatrzymana: ${r.Err}`, 'err'); setStep(4); return }
       setReport(r.Ok ?? null)
       setStep(6)
       onChanged()
     })
-    return () => { for (const u of [a, a2, b, c]) u.then((f) => f()) }
+    // Widok mógł powstać już po starcie skanu lub przenoszenia (przeładowanie okna): odtwarzamy stan z programu.
+    // Zdarzenia przychodzą dalej, a ten odczyt tylko ustawia punkt wyjścia, więc nie nadpisuje nowszych danych.
+    let alive = true
+    diskopsState().then((st) => {
+      if (!alive || !st || gotEvent.current) return
+      if (st.running || st.opDone) {
+        if (st.opEvent) { setEv((x) => x ?? st.opEvent); lastPhase.current = st.opEvent.phase }
+        if (st.opDone) {
+          diskopsAck('op').catch(() => {})
+          if (st.opDone.Ok) { setReport(st.opDone.Ok); setStep(6); onChanged() } else if (st.opDone.Err) say(`Operacja zatrzymana: ${st.opDone.Err}`, 'err')
+        } else { setStartedAt((t) => t || Date.now()); setStep(5) }
+        return
+      }
+      if (st.scanning) { setFound(null); setScanEv((x) => x ?? st.scanEvent); setStep(2) }
+      else if (st.scanDone) {
+        diskopsAck('scan').catch(() => {})
+        if (st.scanDone.Ok) { setFound(st.scanDone.Ok); setScanEv(st.scanEvent && { ...st.scanEvent, phase: 'done' }); setStep(2) }
+      }
+    }).catch(() => {})
+    return () => { alive = false; for (const u of [a, a2, b, c]) u.then((f) => f()) }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => {
