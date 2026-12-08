@@ -15,7 +15,6 @@ vi.mock('@tauri-apps/api/event', () => ({
   },
 }))
 vi.mock('@tauri-apps/api/core', () => ({
-  convertFileSrc: (p: string) => p,
   invoke: async (cmd: string) => {
     calls.push(cmd)
     if (cmd === 'diskops_state') return state
