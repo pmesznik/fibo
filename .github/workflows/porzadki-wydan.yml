@@ -1,0 +1,30 @@
+# Porządki w wydaniach: na GitHubie zostaje aktualna wersja i 2 poprzednie.
+# Starsze wydania (pliki instalacyjne) są usuwane. Tagi git zostają,
+# więc każdą wersję da się odtworzyć z kodu. Wydanie "debug-latest" zostaje zawsze.
+# Zasada zatwierdzona przez właściciela repozytorium.
+name: Porządki w wydaniach
+
+on:
+  schedule:
+    - cron: "30 3 * * *"   # codziennie w nocy
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  porzadki:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Zostaw 3 najnowsze wydania
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ZOSTAW: "3"
+        run: |
+          gh api "repos/$REPO/releases?per_page=100" \
+            --jq "[.[] | select(.draft == false and .tag_name != \"debug-latest\")] | sort_by(.created_at) | reverse | .[$ZOSTAW:][] | \"\(.id) \(.tag_name)\"" \
+          | while read -r id tag; do
+              echo "Usuwam stare wydanie $tag (tag zostaje)"
+              gh api -X DELETE "repos/$REPO/releases/$id"
+            done
