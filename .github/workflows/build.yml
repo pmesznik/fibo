@@ -104,3 +104,18 @@ jobs:
             app/src-tauri/target/release/bundle/nsis/FIBO_${{ steps.ver.outputs.version }}_x64-setup.exe.sig
             app/src-tauri/target/release/bundle/nsis/latest.json
           fail_on_unmatched_files: true
+
+      - name: Porządki w wydaniach, zostają 3 najnowsze (tylko dla tagów)
+        # Zasada właściciela: aktualna wersja i 2 starsze jako zapas. Tagi git zostają.
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/$REPO/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false)] | sort_by(.created_at) | reverse | .[3:][] | "\(.id) \(.tag_name)"' \
+          | while read -r id tag; do
+              echo "Usuwam stare wydanie $tag (tag zostaje)"
+              gh api -X DELETE "repos/$REPO/releases/$id"
+            done
