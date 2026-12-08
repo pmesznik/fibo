@@ -166,6 +166,9 @@ export default function App() {
   // Zakładka Duplikaty zostaje w pamięci po pierwszym otwarciu, żeby wyniki szukania nie znikały przy przełączaniu zakładek.
   const [dupsSeen, setDupsSeen] = useState(false)
   useEffect(() => { if (mode === 'dups') setDupsSeen(true) }, [mode])
+  const [diskSeen, setDiskSeen] = useState(false)
+  const [diskBusy, setDiskBusy] = useState(false)
+  useEffect(() => { if (mode === 'disk') setDiskSeen(true) }, [mode])
   const [drawer, setDrawer] = useState(false)
   const [query, setQuery] = useState('')
   // Filtrowanie dużej biblioteki idzie za wpisywanym tekstem z opóźnieniem, więc pole szukania nie zacina się przy każdym znaku.
@@ -1264,7 +1267,7 @@ export default function App() {
 
       <nav id="tabs" className="glass" aria-label="Widoki">
         {TABS.map((t) => (
-          <button key={t.id} className={(person && !person.memory ? 'people' : mode) === t.id ? 'active' : ''} aria-current={(person && !person.memory ? 'people' : mode) === t.id ? 'page' : undefined}
+          <button key={t.id} className={`${(person && !person.memory ? 'people' : mode) === t.id ? 'active' : ''}${t.id === 'disk' && diskBusy ? ' working' : ''}`} title={t.id === 'disk' && diskBusy ? 'Porządki: trwa operacja' : undefined} aria-current={(person && !person.memory ? 'people' : mode) === t.id ? 'page' : undefined}
             // Przełączenie jako przejście: okno od razu reaguje na kliknięcie, a cięższy widok rysuje się bez blokowania.
             onClick={() => startTransition(() => { setMode(t.id); if (t.id === 'albums') setFolder(null); if (t.id === 'albums' || t.id === 'library') { setAlbumId(null); setPerson(null) } })}>
             <t.icon size={19} strokeWidth={1.8} />
@@ -1797,7 +1800,12 @@ export default function App() {
           </div>
         )}
 
-        {mode === 'disk' && <DiskCleanup locked={locked} say={say} onChanged={() => { reload() }} />}
+        {/* Porządki zostają zamontowane po pierwszym wejściu: skan i przenoszenie trwają w tle, a po powrocie widać ten sam postęp. */}
+        {diskSeen && (
+          <div hidden={mode !== 'disk'}>
+            <DiskCleanup locked={locked} say={say} onChanged={() => { reload() }} onBusy={setDiskBusy} />
+          </div>
+        )}
 
         {mode === 'people' && (
           <People say={say} ask={setConfirm} onChanged={() => {}} faceSize={faceSize} onFaceSize={setFaceSize}
