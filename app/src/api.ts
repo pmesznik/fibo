@@ -345,3 +345,8 @@ export type ScanEvent = { phase: 'walk' | 'hash' | 'done'; dirs: number; files: 
 /** Szuka identycznych katalogów w wybranych dyskach i folderach bez dodawania ich do biblioteki. Postęp: `diskops-scan-progress`, wynik: `diskops-scan-done`. */
 export const diskopsScan = (roots: string[]) => invoke<void>('diskops_scan', { roots })
 export const diskopsScanCancel = () => invoke<void>('diskops_scan_cancel')
+type Res<T> = { Ok?: T; Err?: string }
+/** Stan po stronie programu: skan i przenoszenie trwają niezależnie od widoku, więc po powrocie (lub przeładowaniu okna) interfejs pyta, co się dzieje. */
+export type DiskState = { scanning: boolean; scanEvent: ScanEvent | null; scanDone: Res<ScanGroup[]> | null; running: boolean; opEvent: DiskEvent | null; opDone: Res<DiskReport> | null }
+export const diskopsState = () => invoke<DiskState>('diskops_state')
+export const diskopsAck = (kind: 'scan' | 'op') => invoke<void>('diskops_ack', { kind })
