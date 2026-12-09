@@ -11,6 +11,7 @@
 #>
 param(
   [switch]$Publikuj,
+  [switch]$BezBudowania,   # instalator juz jest zbudowany: pomin budowanie, tylko podpisz / latest.json / publikuj
   [string]$Repo = 'pmesznik/fibo'
 )
 # Continue: w PowerShell 5.1 stderr programow zewnetrznych przy 'Stop' przerywa skrypt. Bledy sprawdzamy sami (Sprawdz).
@@ -54,6 +55,10 @@ if (-not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
   $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
 }
 
+$hasloTmp = $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+if ($BezBudowania) {
+  Write-Host 'Pomijam budowanie (-BezBudowania), uzywam istniejacego instalatora.'
+} else {
 Krok 'Instalacja zaleznosci (npm ci)'
 npm.cmd ci --ignore-scripts; Sprawdz 'npm ci'
 
@@ -62,12 +67,13 @@ node scripts/fetch-models.mjs; Sprawdz 'fetch-models'
 
 # Budowanie bez klucza w srodowisku, jak w workflow: kod zaleznosci go nie widzi.
 Krok 'Budowanie instalatora (to potrwa kilka-kilkanascie minut)'
-$hasloTmp = $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
+Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY_PATH -ErrorAction SilentlyContinue
 $cfg = Join-Path $env:TEMP 'fibo-bez-podpisu.json'
 [IO.File]::WriteAllText($cfg, '{"bundle":{"createUpdaterArtifacts":false}}')
 npx.cmd tauri build --config $cfg; Sprawdz 'tauri build'
+}
 
 $dir = Join-Path $app 'src-tauri\target\release\bundle\nsis'
 $exeName = "FIBO_${version}_x64-setup.exe"
@@ -76,7 +82,9 @@ if (-not (Test-Path $exe)) { throw "Brak instalatora $exe" }
 
 Krok 'Podpis aktualizacji'
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $hasloTmp
-$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content $keyPath -Raw
+# Tauri czyta klucz ze zmiennych TAURI_SIGNING_PRIVATE_KEY lub ..._PATH; dwie naraz sie wykluczaja, wiec zostaje tylko jedna.
+Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY_PATH -ErrorAction SilentlyContinue
+$env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content $keyPath -Raw).Trim()
 npx.cmd tauri signer sign $exe; Sprawdz 'tauri signer sign'
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
