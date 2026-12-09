@@ -346,9 +346,15 @@ export type ScanEvent = { phase: 'walk' | 'hash' | 'done'; dirs: number; files: 
 /** `keep`: grupy z poprzedniego wyniku, które zostają (przeskanowanie tylko zmienionych katalogów). */
 export const diskopsScan = (roots: string[], keep?: ScanGroup[]) => invoke<void>('diskops_scan', { roots, keep: keep ?? null })
 export const diskopsScanCancel = () => invoke<void>('diskops_scan_cancel')
+/** Strumień wyników skanu (zdarzenie `diskops-scan-feed`): `prelim` to grupy wstępne (tylko podgląd), `resolved` to grupy potwierdzone sumami SHA-256 dla kandydata `id`, `drop` usuwa zagnieżdżone. */
+export type ScanFeed = { kind: 'prelim' | 'resolved' | 'drop'; id: string; groups: ScanGroup[]; ids: string[] }
+/** Które katalogi są jeszcze potrzebne trwającemu skanowi (nie wolno ich przenosić ani usuwać). */
+export const diskopsBlocked = (paths: string[]) => invoke<string[]>('diskops_blocked', { paths })
+/** Które katalogi już nie istnieją (np. po przeniesieniu). */
+export const diskopsGone = (paths: string[]) => invoke<string[]>('diskops_gone', { paths })
 type Res<T> = { Ok?: T; Err?: string }
 /** Stan po stronie programu: skan i przenoszenie trwają niezależnie od widoku, więc po powrocie (lub przeładowaniu okna) interfejs pyta, co się dzieje. */
-export type DiskState = { scanning: boolean; scanPaused?: boolean; paused?: boolean; scanEvent: ScanEvent | null; scanDone: Res<ScanGroup[]> | null; running: boolean; opEvent: DiskEvent | null; opDone: Res<DiskReport> | null }
+export type DiskState = { scanning: boolean; scanGroups?: ScanGroup[]; scanPrelim?: ScanGroup[]; scanPaused?: boolean; paused?: boolean; scanEvent: ScanEvent | null; scanDone: Res<ScanGroup[]> | null; running: boolean; opEvent: DiskEvent | null; opDone: Res<DiskReport> | null }
 export const diskopsState = () => invoke<DiskState>('diskops_state')
 export const diskopsAck = (kind: 'scan' | 'op') => invoke<void>('diskops_ack', { kind })
 

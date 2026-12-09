@@ -18,6 +18,8 @@ static CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static SCAN_CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static SCANNING: AtomicBool = AtomicBool::new(false);
+/// Katalogi, których skan jeszcze potrzebuje do porównań: operacje na dysku ich nie ruszają.
+static PENDING: core::Pending = core::Pending::new();
 
 /// Ostatni stan skanu i operacji po stronie programu. Interfejs może zostać zbudowany od nowa (przeładowanie okna, powrót do zakładki),
 /// a skan i przenoszenie trwają dalej, więc po powrocie pytamy o ten stan zamiast liczyć na to, że widok pamięta sam.
@@ -31,11 +33,14 @@ pub struct Snapshot {
     pub scan_event: Option<core::ScanEvent>,
     /// Wynik skanu, który nie został jeszcze odebrany przez interfejs.
     pub scan_done: Option<Result<Vec<core::ScanGroup>, String>>,
+    /// Grupy potwierdzone sumami SHA-256 do tej pory (do odtworzenia widoku w trakcie skanu) i grupy wstępne (tylko podgląd).
+    pub scan_groups: Vec<core::ScanGroup>,
+    pub scan_prelim: Vec<core::ScanGroup>,
     pub running: bool,
     pub op_event: Option<Event>,
     pub op_done: Option<Result<Report, String>>,
 }
-static SNAP: Mutex<Snapshot> = Mutex::new(Snapshot { scanning: false, scan_paused: false, paused: false, scan_event: None, scan_done: None, running: false, op_event: None, op_done: None });
+static SNAP: Mutex<Snapshot> = Mutex::new(Snapshot { scanning: false, scan_paused: false, paused: false, scan_event: None, scan_done: None, scan_groups: Vec::new(), scan_prelim: Vec::new(), running: false, op_event: None, op_done: None });
 
 fn snap<R>(f: impl FnOnce(&mut Snapshot) -> R) -> R {
     let mut g = SNAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -43,14 +48,54 @@ fn snap<R>(f: impl FnOnce(&mut Snapshot) -> R) -> R {
 }
 
 #[tauri::command]
-pub fn diskops_state() -> Snapshot {
-    snap(|s| {
+pub async fn diskops_state() -> Snapshot {
+    let mut out = snap(|s| {
         s.scanning = SCANNING.load(Ordering::SeqCst);
         s.running = RUNNING.load(Ordering::SeqCst);
         s.paused = s.running && ctl().get() == 1;
         s.scan_paused = s.scanning && SCAN_CTL.get().map_or(false, |c| c.get() == 1);
         s.clone()
-    })
+    });
+    if out.scanning {
+        // Katalogi przeniesione lub usunięte w trakcie skanu nie mogą wrócić na listę po odtworzeniu widoku (odczyt dysku poza blokadą stanu).
+        let g = std::mem::take(&mut out.scan_groups);
+        out.scan_groups = tauri::async_runtime::spawn_blocking(move || prune_gone(g)).await.unwrap_or_default();
+    }
+    out
+}
+
+/// Usuwa z grup katalogi, których już nie ma (np. przeniesione w trakcie skanu), i grupy, w których zostało mniej niż dwa miejsca.
+fn prune_gone(groups: Vec<core::ScanGroup>) -> Vec<core::ScanGroup> {
+    groups
+        .into_iter()
+        .filter_map(|mut g| {
+            g.members.retain(|m| Path::new(m).is_dir());
+            (g.members.len() > 1).then_some(g)
+        })
+        .collect()
+}
+
+/// Które z podanych katalogów są jeszcze potrzebne trwającemu skanowi (nie wolno ich ruszać). Tylko pamięć, bez dysku.
+#[tauri::command]
+pub fn diskops_blocked(paths: Vec<String>) -> Vec<String> {
+    let ps: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
+    PENDING.blocking(&ps).into_iter().map(|p| p.display().to_string()).collect()
+}
+
+/// Które z podanych katalogów już nie istnieją (np. po przeniesieniu).
+#[tauri::command]
+pub async fn diskops_gone(paths: Vec<String>) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || paths.into_iter().filter(|p| !Path::new(p).is_dir()).collect()).await.unwrap_or_default()
+}
+
+/// Operacja nie może ruszać katalogów, których skan jeszcze potrzebuje: ani źródeł, ani miejsca docelowego.
+fn check_pending(ops: &[Op], options: &Options) -> Result<(), String> {
+    let mut ps: Vec<std::path::PathBuf> = ops.iter().map(|o| std::path::PathBuf::from(&o.source)).collect();
+    ps.extend(options.dest_dir.iter().map(std::path::PathBuf::from));
+    match PENDING.blocking(&ps).first() {
+        Some(p) => Err(format!("Skan jeszcze porównuje katalog „{}”. Poczekaj, aż skan sprawdzi tę grupę (zniknie oznaczenie „czeka na skan”), albo zakończ skan.", p.display())),
+        None => Ok(()),
+    }
 }
 
 /// Interfejs odebrał wynik („scan” albo „op”): nie pokazujemy go drugi raz.
@@ -188,6 +233,7 @@ pub struct PlanReport {
 /// Sprawdza plan bez zmieniania czegokolwiek: miejsce, prawa, blokady, Kosz.
 #[tauri::command]
 pub fn diskops_plan(app: AppHandle, ops: Vec<Op>, options: Options) -> Result<PlanReport, String> {
+    check_pending(&ops, &options)?;
     let (journal, _) = journal_file(&app)?;
     let env = AppEnv { app, journal: Mutex::new(journal), progress: None, resume: Default::default() };
     let (checks, space, need) = core::preflight(&env, &ops, &options);
@@ -209,6 +255,7 @@ fn open_store(app: &AppHandle) -> Result<Store, String> {
 /// Pełne uruchomienie (nie próbne) zapisuje zlecenie na dysk, więc po wyłączeniu programu można je wznowić.
 #[tauri::command]
 pub fn diskops_start(app: AppHandle, ops: Vec<Op>, options: Options) -> Result<String, String> {
+    check_pending(&ops, &options)?;
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("Inna operacja na dysku jeszcze trwa".into());
     }
@@ -296,7 +343,8 @@ pub fn diskops_scan(app: AppHandle, roots: Vec<String>, keep: Option<Vec<core::S
     }
     let c = SCAN_CTL.get_or_init(|| Arc::new(Ctl::default())).clone();
     c.set(0);
-    snap(|s| { s.scan_event = None; s.scan_done = None; });
+    snap(|s| { s.scan_event = None; s.scan_done = None; s.scan_groups.clear(); s.scan_prelim.clear(); });
+    PENDING.clear();
     let st = open_store(&app).ok();
     if let Some(st) = &st {
         // Nowy skan zastępuje poprzednią sesję. Sumy plików zostają, więc wznowiony lub powtórzony skan nie czyta drugi raz niezmienionych plików.
@@ -306,13 +354,30 @@ pub fn diskops_scan(app: AppHandle, roots: Vec<String>, keep: Option<Vec<core::S
     std::thread::spawn(move || {
         let paths: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
         let cache = st.as_ref().map(|s| s.open_cache());
-        let res = core::scan_duplicates_cached(&paths, &c, &|e| {
+        let res = core::scan_duplicates_feed(&paths, &c, &|e| {
             snap(|s| s.scan_event = Some(e.clone()));
             let _ = app.emit("diskops-scan-progress", e);
-        }, cache.as_ref());
+        }, cache.as_ref(), &|f| {
+            snap(|s| match f.kind.as_str() {
+                "prelim" => s.scan_prelim = f.groups.clone(),
+                "resolved" => {
+                    s.scan_prelim.retain(|g| g.id != f.id);
+                    s.scan_groups.extend(f.groups.iter().cloned());
+                }
+                "drop" => s.scan_groups.retain(|g| !f.ids.contains(&g.id)),
+                _ => {}
+            });
+            let _ = app.emit("diskops-scan-feed", f);
+        }, &PENDING);
+        PENDING.clear();
         if let Some(cache) = &cache {
             cache.flush();
         }
+        // Katalogi przeniesione lub usunięte w trakcie skanu nie wracają do wyniku (o ile dyski skanu nadal są podłączone).
+        let res = match res {
+            Ok(g) if roots.iter().all(|r| Path::new(r).is_dir()) => Ok(prune_gone(g)),
+            r => r,
+        };
         // Przeskanowanie tylko zmienionych katalogów: dołączamy grupy, których to nie dotyczyło.
         let res = match (res, keep) {
             (Ok(mut g), Some(mut k)) => {
@@ -331,7 +396,7 @@ pub fn diskops_scan(app: AppHandle, roots: Vec<String>, keep: Option<Vec<core::S
                 Err(_) => {}
             }
         }
-        snap(|s| s.scan_done = Some(res.clone()));
+        snap(|s| { s.scan_done = Some(res.clone()); s.scan_groups.clear(); s.scan_prelim.clear(); });
         let _ = app.emit("diskops-scan-done", &res);
         SCANNING.store(false, Ordering::SeqCst);
     });

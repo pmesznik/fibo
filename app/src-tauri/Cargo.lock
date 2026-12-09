@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "fibo"
-version = "0.4.88"
+version = "0.4.89"
 dependencies = [
  "fs2",
  "fs4",

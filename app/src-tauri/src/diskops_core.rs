@@ -13,6 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -972,6 +973,96 @@ pub fn scan_duplicates(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEvent)) 
 
 /// Jak `scan_duplicates`, ale z pamięcią sum: po wyłączeniu programu skan wznawia się bez ponownego czytania plików, które się nie zmieniły.
 pub fn scan_duplicates_cached(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEvent), cache: Option<&HashCache>) -> Result<Vec<ScanGroup>, String> {
+    scan_duplicates_feed(roots, ctl, emit, cache, &|_| {}, &Pending::new())
+}
+
+/// Katalogi (ścieżki znormalizowane), które skan jeszcze musi przeczytać, żeby potwierdzić kandydatów. Operacje na dysku (przenoszenie, usuwanie)
+/// nie mogą ich ruszać w trakcie skanu: zmieniłyby zawartość porównywanych katalogów albo usunęły pliki, które skan dopiero ma przeczytać.
+pub struct Pending(Mutex<Vec<(String, Vec<PathBuf>)>>);
+
+impl Pending {
+    pub const fn new() -> Pending {
+        Pending(Mutex::new(Vec::new()))
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(String, Vec<PathBuf>)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn set(&self, v: Vec<(String, Vec<PathBuf>)>) {
+        *self.lock() = v;
+    }
+    fn resolve(&self, sig: &str) {
+        self.lock().retain(|(s, _)| s != sig);
+    }
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+    /// Które z podanych ścieżek zachodzą na katalog, którego skan jeszcze potrzebuje (ta sama, w środku albo zawierająca go).
+    pub fn blocking(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let g = self.lock();
+        if g.is_empty() {
+            return vec![];
+        }
+        paths
+            .iter()
+            .filter(|p| {
+                let n = norm(p);
+                g.iter().any(|(_, ms)| ms.iter().any(|m| n.starts_with(m) || m.starts_with(&n)))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Zdarzenie strumienia wyników skanu: grupy można oglądać i wybierać, zanim skan się skończy.
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanFeed {
+    /// `prelim`: lista grup wstępnych (zgodne nazwy i rozmiary, sumy jeszcze niesprawdzone), tylko do podglądu.
+    /// `resolved`: kandydat `id` sprawdzony sumami SHA-256, `groups` to potwierdzone grupy (może ich nie być wcale).
+    /// `drop`: potwierdzone grupy `ids` okazały się zagnieżdżone w innych i znikają z listy.
+    pub kind: String,
+    pub id: String,
+    pub groups: Vec<ScanGroup>,
+    pub ids: Vec<String>,
+}
+
+/// Indeks grup do szybkiego sprawdzania zagnieżdżenia (bez porównywania każdej pary).
+/// Grupa jest zagnieżdżona, gdy każdy jej katalog leży ściśle wewnątrz któregoś katalogu innej grupy (to podfoldery powielonego katalogu).
+#[derive(Default)]
+struct NestIndex {
+    by_path: std::collections::HashMap<PathBuf, Vec<usize>>,
+    sets: Vec<std::collections::HashSet<PathBuf>>,
+}
+
+impl NestIndex {
+    fn add(&mut self, members: &[PathBuf]) -> usize {
+        let i = self.sets.len();
+        for m in members {
+            self.by_path.entry(m.clone()).or_default().push(i);
+        }
+        self.sets.push(members.iter().cloned().collect());
+        i
+    }
+    fn nested(&self, mine: &[PathBuf], skip: Option<usize>) -> bool {
+        let Some(first) = mine.first() else { return false };
+        for a in first.ancestors().skip(1) {
+            for &j in self.by_path.get(a).into_iter().flatten() {
+                if Some(j) != skip && mine.iter().all(|m| m.ancestors().skip(1).any(|x| self.sets[j].contains(x))) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Jak `scan_duplicates_cached`, ale potwierdzone grupy trafiają do `feed` od razu po sprawdzeniu sum, a katalogi jeszcze potrzebne skanowi są w `pending`.
+/// Przeglądanie katalogów (nazwy i rozmiary) kończy się przed pierwszym czytaniem plików, więc zbiór kandydatów jest już pełny
+/// i potwierdzona grupa nie może się później powiększyć.
+pub fn scan_duplicates_feed(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEvent), cache: Option<&HashCache>, feed: &dyn Fn(&ScanFeed), pending: &Pending) -> Result<Vec<ScanGroup>, String> {
     let mut infos = Vec::new();
     let mut ev = ScanEvent { phase: "walk".into(), ..Default::default() };
     for r in roots {
@@ -982,19 +1073,47 @@ pub fn scan_duplicates_cached(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanE
         signature(r, whole, ctl, &mut infos, &mut ev, emit)?;
     }
     emit(&ev);
-    // Kandydaci: ten sam podpis, co najmniej dwa miejsca. Korzenie skanu nie są kandydatami do usunięcia, jeśli leżą jeden w drugim (to ta sama zawartość).
+    // Kandydaci: ten sam podpis, co najmniej dwa miejsca.
     let mut by: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
     for (i, d) in infos.iter().enumerate() {
         by.entry(d.sig.clone()).or_default().push(i);
     }
-    let cands: Vec<Vec<usize>> = by.into_values().filter(|v| v.len() > 1).collect();
-    let total: u64 = cands.iter().flat_map(|g| g.iter()).map(|&i| infos[i].bytes).sum();
+    let mut cands: Vec<(String, Vec<usize>)> = by.into_iter().filter(|(_, v)| v.len() > 1).collect();
+    // Najpierw największe oszczędności; przy remisie krótsza ścieżka (katalog zewnętrzny przed zagnieżdżonym), a na końcu podpis dla stałej kolejności.
+    let shortest = |v: &Vec<usize>| v.iter().map(|&i| infos[i].path.as_os_str().len()).min().unwrap_or(0);
+    cands.sort_by(|a, b| {
+        let key = |g: &(String, Vec<usize>)| infos[g.1[0]].bytes * (g.1.len() as u64 - 1);
+        key(b).cmp(&key(a)).then(infos[b.1[0]].bytes.cmp(&infos[a.1[0]].bytes)).then(shortest(&a.1).cmp(&shortest(&b.1))).then(a.0.cmp(&b.0))
+    });
+    let paths_of = |v: &Vec<usize>| -> Vec<PathBuf> { v.iter().map(|&i| norm(&infos[i].path)).collect() };
+    let cand_paths: Vec<Vec<PathBuf>> = cands.iter().map(|(_, v)| paths_of(v)).collect();
+    pending.set(cands.iter().zip(&cand_paths).map(|((s, _), p)| (s.clone(), p.clone())).collect());
+    // Podgląd wstępny: bez grup zagnieżdżonych w innych kandydatach (to podfoldery powielonego katalogu).
+    let mut cand_ix = NestIndex::default();
+    for p in &cand_paths {
+        cand_ix.add(p);
+    }
+    let prelim: Vec<ScanGroup> = cands
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !cand_ix.nested(&cand_paths[*i], Some(*i)))
+        .map(|(_, (sig, v))| {
+            let mut members: Vec<String> = v.iter().map(|&i| infos[i].path.display().to_string()).collect();
+            members.sort();
+            ScanGroup { id: sig.clone(), files: infos[v[0]].files, bytes: infos[v[0]].bytes, members }
+        })
+        .collect();
+    feed(&ScanFeed { kind: "prelim".into(), groups: prelim, ..Default::default() });
+    let total: u64 = cands.iter().flat_map(|g| g.1.iter()).map(|&i| infos[i].bytes).sum();
     ev.phase = "hash".into();
     ev.total = total;
     emit(&ev);
-    let mut confirmed: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
     let mut done = 0u64;
-    for g in &cands {
+    let mut emitted: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    let mut emitted_ix = NestIndex::default();
+    let mut out: Vec<ScanGroup> = Vec::new();
+    for (sig, g) in &cands {
+        let mut confirmed: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
         for &i in g {
             ev.current = infos[i].path.display().to_string();
             let mut last = ev.done;
@@ -1024,35 +1143,41 @@ pub fn scan_duplicates_cached(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanE
                     continue; // nieczytelny lub z dowiązaniami: bez ryzyka pomijamy
                 }
             };
-            confirmed.entry(format!("{}:{h}", infos[i].sig)).or_default().push(i);
+            confirmed.entry(h).or_default().push(i);
         }
+        let mut fresh: Vec<ScanGroup> = Vec::new();
+        let mut keys: Vec<&String> = confirmed.keys().collect();
+        keys.sort();
+        for h in keys {
+            let v = &confirmed[h];
+            if v.len() < 2 {
+                continue;
+            }
+            let mine = paths_of(v);
+            // Zagnieżdżona w grupie potwierdzonej wcześniej (zewnętrzne są sprawdzane pierwsze): to podfoldery kopii, nie osobny duplikat.
+            if emitted_ix.nested(&mine, None) {
+                continue;
+            }
+            let id = format!("{sig}:{h}");
+            let mut members: Vec<String> = v.iter().map(|&i| infos[i].path.display().to_string()).collect();
+            members.sort();
+            emitted_ix.add(&mine);
+            emitted.push((id.clone(), mine));
+            fresh.push(ScanGroup { id, files: infos[v[0]].files, bytes: infos[v[0]].bytes, members });
+        }
+        out.extend(fresh.iter().cloned());
+        pending.resolve(sig);
+        feed(&ScanFeed { kind: "resolved".into(), id: sig.clone(), groups: fresh, ..Default::default() });
     }
     if let Some(c) = cache {
         c.flush();
     }
-    let mut groups: Vec<(String, Vec<usize>)> = confirmed.into_iter().filter(|(_, v)| v.len() > 1).collect();
-    // Katalogi zagnieżdżone w powielonym katalogu (podfoldery kopii) nie są osobnymi duplikatami.
-    let member_paths: Vec<(usize, Vec<PathBuf>)> = groups.iter().enumerate().map(|(gi, (_, v))| (gi, v.iter().map(|&i| norm(&infos[i].path)).collect())).collect();
-    let nested = |gi: usize| -> bool {
-        let mine = &member_paths[gi].1;
-        member_paths.iter().any(|(hj, others)| {
-            *hj != gi && mine.iter().all(|m| others.iter().any(|o| m != o && m.starts_with(o)))
-        })
-    };
-    let drop: Vec<bool> = (0..groups.len()).map(nested).collect();
-    let mut i = 0;
-    groups.retain(|_| {
-        i += 1;
-        !drop[i - 1]
-    });
-    let mut out: Vec<ScanGroup> = groups
-        .into_iter()
-        .map(|(id, v)| {
-            let mut members: Vec<String> = v.iter().map(|&i| infos[i].path.display().to_string()).collect();
-            members.sort();
-            ScanGroup { id, files: infos[v[0]].files, bytes: infos[v[0]].bytes, members }
-        })
-        .collect();
+    // Kontrola końcowa na wypadek remisu w kolejności: grupa zagnieżdżona w innej potwierdzonej znika (jak w skanie bez strumienia).
+    let drop: Vec<String> = emitted.iter().enumerate().filter(|(i, (_, p))| emitted_ix.nested(p, Some(*i))).map(|(_, (id, _))| id.clone()).collect();
+    if !drop.is_empty() {
+        out.retain(|g| !drop.contains(&g.id));
+        feed(&ScanFeed { kind: "drop".into(), ids: drop, ..Default::default() });
+    }
     out.sort_by(|a, b| (b.bytes * (b.members.len() as u64 - 1)).cmp(&(a.bytes * (a.members.len() as u64 - 1))));
     ev.phase = "done".into();
     emit(&ev);
@@ -1368,6 +1493,62 @@ mod tests {
         assert_eq!(top.files, 2);
         // Podkatalog sub też jest identyczny w obu kopiach, ale jako zagnieżdżony nie tworzy osobnej grupy.
         assert!(!g.iter().any(|g| g.members.iter().any(|m| m.ends_with("sub"))));
+    }
+
+    #[test]
+    fn scan_feed_streams_confirmed_groups_and_locks_unresolved_dirs() {
+        let r = tmp("feed");
+        let (a, b) = (r.join("d1"), r.join("d2"));
+        mk(&a.join("Ślub"));
+        mk(&b.join("Ślub kopia"));
+        // Ten sam podpis (nazwy i rozmiary), inna zawartość: wygląda na kopię, ale SHA-256 jej nie potwierdzi.
+        for d in [&a, &b] {
+            fs::create_dir_all(d.join("Fałszywe")).unwrap();
+        }
+        fs::write(a.join("Fałszywe/x.jpg"), b"aaaa").unwrap();
+        fs::write(b.join("Fałszywe/x.jpg"), b"bbbb").unwrap();
+        let ctl = Ctl::default();
+        let pending = Pending::new();
+        let feed: RefCell<Vec<ScanFeed>> = RefCell::new(vec![]);
+        let seen_blocked: RefCell<Vec<usize>> = RefCell::new(vec![]);
+        let res = scan_duplicates_feed(&[a.clone(), b.clone()], &ctl, &|_| {}, None, &|f| {
+            // Podczas skanu katalogi niesprawdzone jeszcze skanem są zablokowane, sprawdzone (grupa potwierdzona) już nie.
+            seen_blocked.borrow_mut().push(pending.blocking(&[a.join("Ślub"), a.join("Fałszywe")]).len());
+            feed.borrow_mut().push(f.clone());
+        }, &pending)
+        .unwrap();
+        let feed = feed.into_inner();
+        assert_eq!(feed[0].kind, "prelim");
+        // Wstępnie: Ślub i Fałszywe (sub jest zagnieżdżony w Ślubie, więc go nie ma).
+        assert_eq!(feed[0].groups.len(), 2, "{:?}", feed[0].groups.iter().map(|g| &g.members).collect::<Vec<_>>());
+        let resolved: Vec<&ScanFeed> = feed.iter().filter(|f| f.kind == "resolved").collect();
+        assert_eq!(resolved.len(), 3, "po jednym zdarzeniu na kandydata (z podfolderem sub)");
+        let confirmed: Vec<&ScanGroup> = resolved.iter().flat_map(|f| f.groups.iter()).collect();
+        assert_eq!(confirmed.len(), 1, "tylko Ślub jest potwierdzony; sub jest zagnieżdżony, a Fałszywe różni się zawartością");
+        assert!(confirmed[0].members.iter().all(|m| m.contains("Ślub")));
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, confirmed[0].id);
+        // Pierwsze zdarzenie (prelim): wszystko zablokowane. Ostatnie: nic nie jest już potrzebne skanowi.
+        assert!(seen_blocked.borrow()[0] >= 2);
+        assert_eq!(*seen_blocked.borrow().last().unwrap(), 0);
+        assert!(pending.is_empty());
+        // Po wycofaniu się skanu można ruszać katalogi; a katalog spoza skanu nigdy nie jest blokowany.
+        assert!(pending.blocking(&[r.join("inny")]).is_empty());
+    }
+
+    #[test]
+    fn pending_blocks_paths_overlapping_in_both_directions() {
+        let r = tmp("pend");
+        mk(&r.join("x/kopia"));
+        let p = Pending::new();
+        p.set(vec![("s".into(), vec![norm(&r.join("x/kopia/sub"))])]);
+        // sam katalog, katalog zawierający i katalog wewnątrz
+        assert_eq!(p.blocking(&[r.join("x/kopia/sub")]).len(), 1);
+        assert_eq!(p.blocking(&[r.join("x/kopia")]).len(), 1);
+        assert_eq!(p.blocking(&[r.join("x/kopia/sub/glebiej")]).len(), 1);
+        assert!(p.blocking(&[r.join("x/inny")]).is_empty());
+        p.resolve("s");
+        assert!(p.blocking(&[r.join("x/kopia")]).is_empty());
     }
 
     #[test]

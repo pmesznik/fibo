@@ -177,3 +177,62 @@ describe('Porządki: Wstrzymaj i wznowienie po wyłączeniu programu', () => {
     }, { timeout: 3000 })
   })
 })
+
+describe('Porządki: działanie na duplikatach w trakcie skanu', () => {
+  const grp = { id: 's1:h1', files: 4, bytes: 4e9, members: ['Z:\\Foto\\Ślub', 'Z:\\Kopia\\Ślub'] }
+  const wst = { id: 's2', files: 2, bytes: 1e9, members: ['Z:\\A\\Urlop', 'Z:\\B\\Urlop'] }
+
+  it('potwierdzona grupa pojawia się przed końcem skanu i można ją zaznaczyć, a wstępne nie mają akcji', async () => {
+    render(<App />)
+    await startScan()
+    await emit('diskops-scan-progress', { ...ev(100, 'hash'), total: 10e9, done: 1e9 })
+    await emit('diskops-scan-feed', { kind: 'prelim', id: '', groups: [{ ...grp, id: 's1' }, wst], ids: [] })
+    await emit('diskops-scan-feed', { kind: 'resolved', id: 's1', groups: [grp], ids: [] })
+    fireEvent.click(await screen.findByRole('button', { name: /Zobacz i działaj już teraz/ }))
+    expect(await screen.findByText(/potwierdzona \(SHA-256\)/)).toBeTruthy()
+    expect(screen.getByText(/Skan trwa/)).toBeTruthy()
+    expect(screen.getByText(/Wstępne grupy: 1/)).toBeTruthy()
+    const cb = screen.getAllByRole('button', { name: /Zaznacz Ślub/ }).find((b) => !(b as HTMLButtonElement).disabled)
+    expect(cb).toBeTruthy()
+    fireEvent.click(cb!)
+    await waitFor(() => expect(screen.getByText(/1 katalogów|katalogów/)).toBeTruthy())
+  })
+
+  it('katalog, który skan jeszcze porównuje, jest zablokowany do zaznaczenia ("czeka na skan")', async () => {
+    answers.diskops_blocked = ['Z:\\Foto\\Ślub', 'Z:\\Kopia\\Ślub']
+    render(<App />)
+    await startScan()
+    await emit('diskops-scan-feed', { kind: 'resolved', id: 's1', groups: [grp], ids: [] })
+    fireEvent.click(await screen.findByRole('button', { name: /Zobacz i działaj już teraz/ }))
+    await waitFor(() => expect(screen.getAllByText(/czeka na skan/).length).toBeGreaterThan(0))
+    for (const b of screen.getAllByRole('button', { name: /Zaznacz Ślub/ })) expect((b as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('koniec skanu zastępuje listę końcowym wynikiem i nie zrzuca użytkownika z listy', async () => {
+    render(<App />)
+    await startScan()
+    await emit('diskops-scan-feed', { kind: 'resolved', id: 's1', groups: [grp], ids: [] })
+    fireEvent.click(await screen.findByRole('button', { name: /Zobacz i działaj już teraz/ }))
+    await screen.findByText(/potwierdzona \(SHA-256\)/)
+    await emit('diskops-scan-done', { Ok: [grp] })
+    await waitFor(() => expect(screen.queryByText(/Skan trwa/)).toBeNull())
+    expect(screen.getByText(/potwierdzona \(SHA-256\)/)).toBeTruthy()
+  })
+
+  it('przerwanie skanu z potwierdzonymi grupami zostawia je do pracy z ostrzeżeniem o niepełnej liście', async () => {
+    render(<App />)
+    await startScan()
+    await emit('diskops-scan-feed', { kind: 'resolved', id: 's1', groups: [grp], ids: [] })
+    await emit('diskops-scan-done', { Err: 'przerwano' })
+    expect(await screen.findByText(/lista jest niepełna/)).toBeTruthy()
+    expect(screen.getByText(/potwierdzona \(SHA-256\)/)).toBeTruthy()
+  })
+
+  it('widok zbudowany od nowa w trakcie skanu odtwarza potwierdzone grupy', async () => {
+    state = { ...state, scanning: true, scanEvent: ev(300, 'hash'), scanGroups: [grp], scanPrelim: [wst] }
+    render(<App />)
+    tab('Porządki')
+    expect(await screen.findByText(/potwierdzona \(SHA-256\)/)).toBeTruthy()
+    expect(screen.getByText(/Wstępne grupy: 1/)).toBeTruthy()
+  })
+})
