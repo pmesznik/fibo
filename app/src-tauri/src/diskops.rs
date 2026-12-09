@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::diskops_core::{self as core, Check, Ctl, DriveKind, Env, Event, Op, Options, Report, SpaceReport};
+use crate::diskops_core::{self as core, Changed, Check, Ctl, DriveKind, Env, Event, Op, Options, Report, SpaceReport};
+use crate::diskops_store::{self as store, Journal, OpRec, RunSpec, Store};
 use crate::{jobs, AppState};
 
 static CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
@@ -24,6 +25,9 @@ static SCANNING: AtomicBool = AtomicBool::new(false);
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub scanning: bool,
+    /// Skan lub przenoszenie wstrzymane przyciskiem (wątek stoi i czeka na „Wznów”).
+    pub scan_paused: bool,
+    pub paused: bool,
     pub scan_event: Option<core::ScanEvent>,
     /// Wynik skanu, który nie został jeszcze odebrany przez interfejs.
     pub scan_done: Option<Result<Vec<core::ScanGroup>, String>>,
@@ -31,7 +35,7 @@ pub struct Snapshot {
     pub op_event: Option<Event>,
     pub op_done: Option<Result<Report, String>>,
 }
-static SNAP: Mutex<Snapshot> = Mutex::new(Snapshot { scanning: false, scan_event: None, scan_done: None, running: false, op_event: None, op_done: None });
+static SNAP: Mutex<Snapshot> = Mutex::new(Snapshot { scanning: false, scan_paused: false, paused: false, scan_event: None, scan_done: None, running: false, op_event: None, op_done: None });
 
 fn snap<R>(f: impl FnOnce(&mut Snapshot) -> R) -> R {
     let mut g = SNAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -43,6 +47,8 @@ pub fn diskops_state() -> Snapshot {
     snap(|s| {
         s.scanning = SCANNING.load(Ordering::SeqCst);
         s.running = RUNNING.load(Ordering::SeqCst);
+        s.paused = s.running && ctl().get() == 1;
+        s.scan_paused = s.scanning && SCAN_CTL.get().map_or(false, |c| c.get() == 1);
         s.clone()
     })
 }
@@ -104,9 +110,23 @@ mod sys {
 struct AppEnv {
     app: AppHandle,
     journal: Mutex<fs::File>,
+    /// Trwały dziennik przenoszenia (None w trybie próbnym i przy samym sprawdzaniu planu).
+    progress: Option<Journal>,
+    resume: std::collections::HashMap<usize, OpRec>,
 }
 
 impl Env for AppEnv {
+    fn resume_op(&self, i: usize, src: &str) -> Option<OpRec> {
+        self.resume.get(&i).filter(|r| r.src == src || r.src.is_empty()).cloned().map(|mut r| {
+            r.src = src.to_string();
+            r
+        })
+    }
+    fn checkpoint(&self, rec: serde_json::Value) {
+        if let Some(j) = &self.progress {
+            j.append(&rec);
+        }
+    }
     fn emit(&self, e: &Event) {
         snap(|s| s.op_event = Some(e.clone()));
         let _ = self.app.emit("diskops-progress", e);
@@ -169,7 +189,7 @@ pub struct PlanReport {
 #[tauri::command]
 pub fn diskops_plan(app: AppHandle, ops: Vec<Op>, options: Options) -> Result<PlanReport, String> {
     let (journal, _) = journal_file(&app)?;
-    let env = AppEnv { app, journal: Mutex::new(journal) };
+    let env = AppEnv { app, journal: Mutex::new(journal), progress: None, resume: Default::default() };
     let (checks, space, need) = core::preflight(&env, &ops, &options);
     Ok(PlanReport {
         checks,
@@ -180,12 +200,32 @@ pub fn diskops_plan(app: AppHandle, ops: Vec<Op>, options: Options) -> Result<Pl
     })
 }
 
+/// Katalog trwałego stanu Porządków (sesja, pamięć sum, dziennik przenoszenia).
+fn open_store(app: &AppHandle) -> Result<Store, String> {
+    Ok(Store::new(app.path().app_data_dir().map_err(|e| e.to_string())?.join("porzadki")))
+}
+
 /// Uruchamia operacje w tle. Postęp: zdarzenie `diskops-progress`, koniec: `diskops-done` (raport albo błąd).
+/// Pełne uruchomienie (nie próbne) zapisuje zlecenie na dysk, więc po wyłączeniu programu można je wznowić.
 #[tauri::command]
 pub fn diskops_start(app: AppHandle, ops: Vec<Op>, options: Options) -> Result<String, String> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("Inna operacja na dysku jeszcze trwa".into());
     }
+    if !options.dry_run {
+        let saved = open_store(&app).and_then(|st| {
+            st.clear_progress();
+            st.update(|s| s.run = Some(RunSpec { ops: ops.clone(), options: options.clone(), started: core::now() })).map_err(|e| e.to_string())
+        });
+        if let Err(e) = saved {
+            RUNNING.store(false, Ordering::SeqCst);
+            return Err(format!("Nie mogę zapisać stanu pracy na dysku: {e}"));
+        }
+    }
+    spawn_run(app, ops, options, Default::default(), true)
+}
+
+fn spawn_run(app: AppHandle, ops: Vec<Op>, options: Options, resume: std::collections::HashMap<usize, OpRec>, fresh: bool) -> Result<String, String> {
     let (journal, path) = match journal_file(&app) {
         Ok(j) => j,
         Err(e) => {
@@ -193,13 +233,31 @@ pub fn diskops_start(app: AppHandle, ops: Vec<Op>, options: Options) -> Result<S
             return Err(e);
         }
     };
+    let progress = if options.dry_run { None } else { open_store(&app).ok().and_then(|st| Journal::open(&st.progress_path(), fresh).ok()) };
     let c = ctl();
     c.set(0);
     snap(|s| { s.op_event = None; s.op_done = None; });
-    let env = AppEnv { app: app.clone(), journal: Mutex::new(journal) };
+    let dry = options.dry_run;
+    let env = AppEnv { app: app.clone(), journal: Mutex::new(journal), progress, resume };
     std::thread::spawn(move || {
         let _guard = jobs::Guard::new("diskops");
         let res: Result<Report, String> = core::run(&env, &c, &ops, &options);
+        if !dry {
+            if let Ok(st) = open_store(&app) {
+                match &res {
+                    // Dysk zniknął: stan i częściowe kopie zostają do wznowienia.
+                    Ok(r) if r.resumable => {}
+                    // Koniec pracy (także przerwanie przez użytkownika, które sprząta niepełne kopie): nic do wznawiania.
+                    Ok(r) if !r.aborted => st.clear(),
+                    // Wznowienie nie przeszło kontroli (np. brak folderu): stan zostaje, nic nie jest kasowane.
+                    Err(_) if !fresh => {}
+                    _ => {
+                        st.clear_progress();
+                        let _ = st.update(|s| s.run = None);
+                    }
+                }
+            }
+        }
         snap(|s| s.op_done = Some(res.clone()));
         let _ = app.emit("diskops-done", &res);
         RUNNING.store(false, Ordering::SeqCst);
@@ -229,7 +287,7 @@ pub fn diskops_running() -> bool {
 /// Skanuje wskazane dyski i foldery (jeden lub kilka) w poszukiwaniu identycznych katalogów, bez dodawania ich do biblioteki.
 /// Tylko odczyt. Postęp: `diskops-scan-progress`, koniec: `diskops-scan-done` (lista grup albo błąd).
 #[tauri::command]
-pub fn diskops_scan(app: AppHandle, roots: Vec<String>) -> Result<(), String> {
+pub fn diskops_scan(app: AppHandle, roots: Vec<String>, keep: Option<Vec<core::ScanGroup>>) -> Result<(), String> {
     if roots.is_empty() {
         return Err("Wskaż dysk lub folder do przeszukania".into());
     }
@@ -239,12 +297,40 @@ pub fn diskops_scan(app: AppHandle, roots: Vec<String>) -> Result<(), String> {
     let c = SCAN_CTL.get_or_init(|| Arc::new(Ctl::default())).clone();
     c.set(0);
     snap(|s| { s.scan_event = None; s.scan_done = None; });
+    let st = open_store(&app).ok();
+    if let Some(st) = &st {
+        // Nowy skan zastępuje poprzednią sesję. Sumy plików zostają, więc wznowiony lub powtórzony skan nie czyta drugi raz niezmienionych plików.
+        st.clear();
+        let _ = st.update(|s| s.roots = roots.clone());
+    }
     std::thread::spawn(move || {
         let paths: Vec<std::path::PathBuf> = roots.iter().map(std::path::PathBuf::from).collect();
-        let res = core::scan_duplicates(&paths, &c, &|e| {
+        let cache = st.as_ref().map(|s| s.open_cache());
+        let res = core::scan_duplicates_cached(&paths, &c, &|e| {
             snap(|s| s.scan_event = Some(e.clone()));
             let _ = app.emit("diskops-scan-progress", e);
-        });
+        }, cache.as_ref());
+        if let Some(cache) = &cache {
+            cache.flush();
+        }
+        // Przeskanowanie tylko zmienionych katalogów: dołączamy grupy, których to nie dotyczyło.
+        let res = match (res, keep) {
+            (Ok(mut g), Some(mut k)) => {
+                k.append(&mut g);
+                k.sort_by(|a, b| (b.bytes * (b.members.len() as u64 - 1)).cmp(&(a.bytes * (a.members.len() as u64 - 1))));
+                Ok(k)
+            }
+            (r, _) => r,
+        };
+        if let Some(st) = &st {
+            match &res {
+                Ok(g) => { let _ = st.update(|s| { s.scan_done = true; s.groups = g.clone(); }); }
+                // Przerwane przyciskiem: użytkownik zrezygnował, nie proponujemy wznowienia (sumy zostają w pamięci).
+                Err(e) if e == "przerwano" => st.clear(),
+                // Błąd (np. dysk zniknął): sesja zostaje, można wznowić.
+                Err(_) => {}
+            }
+        }
         snap(|s| s.scan_done = Some(res.clone()));
         let _ = app.emit("diskops-scan-done", &res);
         SCANNING.store(false, Ordering::SeqCst);
@@ -257,4 +343,142 @@ pub fn diskops_scan_cancel() {
     if let Some(c) = SCAN_CTL.get() {
         c.set(2);
     }
+}
+
+/// „pause” albo „resume” dla skanu (przerwanie: `diskops_scan_cancel`).
+#[tauri::command]
+pub fn diskops_scan_control(cmd: String) -> Result<(), String> {
+    let Some(c) = SCAN_CTL.get() else { return Ok(()) };
+    match cmd.as_str() {
+        "pause" if SCANNING.load(Ordering::SeqCst) => c.set(1),
+        "resume" => c.set(0),
+        _ => {}
+    }
+    Ok(())
+}
+
+/* ===== Zapis stanu na dysk i wznowienie po wyłączeniu programu ===== */
+
+/// Interfejs zapisuje swoje wybory (zaznaczenia, kopie, które zostają, miejsce docelowe). Dla programu to nieprzezroczysty JSON.
+#[tauri::command]
+pub fn diskops_session_save(app: AppHandle, ui: serde_json::Value) -> Result<(), String> {
+    let st = open_store(&app)?;
+    if st.load().is_none() {
+        return Ok(()); // nie ma sesji (np. skan został odrzucony): nie zakładamy jej od nowa samym zaznaczeniem
+    }
+    st.update(|s| s.ui = ui).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    pub saved_at: i64,
+    /// scan (skan niedokończony), select (skan gotowy, wybory zapisane), run (przenoszenie w toku)
+    pub stage: String,
+    pub roots: Vec<String>,
+    pub groups: usize,
+    pub ops_total: usize,
+    pub ops_done: usize,
+    pub bytes_done: u64,
+    /// Dyski i foldery, których teraz nie ma (np. odłączony dysk). Stan jest wtedy zachowany, a „Wznów” czeka na ich podłączenie.
+    pub missing: Vec<String>,
+}
+
+fn missing_of(paths: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in paths {
+        let root = core::volume_root(Path::new(&p));
+        let probe = if root.as_os_str().is_empty() { Path::new(&p).to_path_buf() } else { root };
+        if !probe.exists() {
+            let name = probe.display().to_string();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Czy jest niedokończona praca do wznowienia (sprawdzenie szybkie, bez czytania plików).
+#[tauri::command]
+pub fn diskops_session_info(app: AppHandle) -> Option<SessionInfo> {
+    if RUNNING.load(Ordering::SeqCst) || SCANNING.load(Ordering::SeqCst) {
+        return None; // praca trwa w tym uruchomieniu programu: nic do wznawiania
+    }
+    let st = open_store(&app).ok()?;
+    let s = st.load()?;
+    let recs = store::replay(&st.records());
+    let (stage, paths): (&str, Vec<String>) = match &s.run {
+        Some(r) => {
+            // Zrobione operacje nie potrzebują już swoich źródeł, więc ich dysk nie blokuje wznowienia.
+            let done = |i: usize| recs.get(&i).map_or(false, |x| x.done.is_some());
+            let mut v: Vec<String> = r.ops.iter().enumerate().filter(|(i, _)| !done(*i)).flat_map(|(_, o)| [o.source.clone(), o.keeper.clone()]).collect();
+            v.extend(r.options.dest_dir.clone());
+            ("run", v)
+        }
+        None if s.scan_done => ("select", s.roots.clone()),
+        None => ("scan", s.roots.clone()),
+    };
+    if stage == "scan" && s.roots.is_empty() {
+        return None;
+    }
+    let (ops_total, ops_done, bytes_done) = match &s.run {
+        Some(r) => (r.ops.len(), recs.values().filter(|x| x.done.as_ref().map_or(false, |d| d.status == "done")).count(), recs.values().flat_map(|x| x.done.iter()).map(|d| d.bytes).sum()),
+        None => (0, 0, 0),
+    };
+    Some(SessionInfo { saved_at: s.saved_at, stage: stage.into(), groups: s.groups.len(), roots: s.roots, ops_total, ops_done, bytes_done, missing: missing_of(paths) })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resumed {
+    /// scan, select, run
+    pub kind: String,
+    pub roots: Vec<String>,
+    pub groups: Vec<core::ScanGroup>,
+    pub ui: serde_json::Value,
+    /// Katalogi z wyniku skanu, które zniknęły albo zmieniły się od zapisu (do pominięcia i ponownego przeskanowania).
+    pub changed: Vec<Changed>,
+    pub journal: String,
+}
+
+/// Wznawia zapisaną pracę. Gdy dysku brakuje, zwraca błąd i niczego nie kasuje.
+#[tauri::command]
+pub fn diskops_session_resume(app: AppHandle) -> Result<Resumed, String> {
+    let info = diskops_session_info(app.clone()).ok_or("Nie ma zapisanej pracy do wznowienia")?;
+    if !info.missing.is_empty() {
+        return Err(format!("Niedostępne: {}. Podłącz dysk i spróbuj ponownie, zapisany stan jest zachowany.", info.missing.join(", ")));
+    }
+    let st = open_store(&app)?;
+    let s = st.load().ok_or("Zapisany stan jest nieczytelny")?;
+    let mut out = Resumed { kind: info.stage.clone(), roots: s.roots.clone(), groups: vec![], ui: s.ui.clone(), changed: vec![], journal: String::new() };
+    match info.stage.as_str() {
+        "scan" => diskops_scan(app, s.roots.clone(), None)?,
+        "select" => {
+            let cache = st.open_cache();
+            out.changed = core::revalidate(&s.groups, &cache);
+            out.groups = s.groups.clone();
+        }
+        _ => {
+            out.groups = s.groups.clone();
+            let run = s.run.clone().ok_or("Brak zapisanego zlecenia")?;
+            if RUNNING.swap(true, Ordering::SeqCst) {
+                return Err("Inna operacja na dysku jeszcze trwa".into());
+            }
+            let recs = store::replay(&st.records());
+            out.journal = spawn_run(app, run.ops, run.options, recs, false)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Odrzuca zapisaną pracę (sumy plików zostają: to tylko odczyty). Nie rusza żadnych plików użytkownika; niepełne kopie w miejscu docelowym
+/// po przerwanym przenoszeniu zostają na dysku i trzeba je usunąć ręcznie, jeśli praca nie ma być wznowiona.
+#[tauri::command]
+pub fn diskops_session_discard(app: AppHandle) -> Result<(), String> {
+    if RUNNING.load(Ordering::SeqCst) || SCANNING.load(Ordering::SeqCst) {
+        return Err("Praca jeszcze trwa".into());
+    }
+    open_store(&app)?.clear();
+    Ok(())
 }

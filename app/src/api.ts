@@ -332,8 +332,8 @@ export type DiskEvent = {
   totalBytes: number; copied: number; verified: number; freed: number
   filesDone: number; filesTotal: number; rate: number; message: string
 }
-export type DiskResult = { source: string; dest: string | null; status: 'done' | 'skipped' | 'failed'; bytes: number; files: number; message: string }
-export type DiskReport = { results: DiskResult[]; aborted: boolean; bytesDone: number; freed: number; dryRun: boolean }
+export type DiskResult = { source: string; dest: string | null; status: 'done' | 'skipped' | 'failed' | 'changed'; bytes: number; files: number; message: string }
+export type DiskReport = { results: DiskResult[]; aborted: boolean; bytesDone: number; freed: number; dryRun: boolean; resumable?: boolean }
 export const diskopsDrives = () => invoke<DriveInfo[]>('diskops_drives')
 export const diskopsPlan = (ops: DiskOp[], options: DiskOptions) => invoke<DiskPlan>('diskops_plan', { ops, options })
 /** Uruchamia w tle; zwraca ścieżkę dziennika. Postęp: zdarzenie `diskops-progress`, koniec: `diskops-done`. */
@@ -343,10 +343,24 @@ export const diskopsControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<voi
 export type ScanGroup = { id: string; files: number; bytes: number; members: string[] }
 export type ScanEvent = { phase: 'walk' | 'hash' | 'done'; dirs: number; files: number; done: number; total: number; current: string }
 /** Szuka identycznych katalogów w wybranych dyskach i folderach bez dodawania ich do biblioteki. Postęp: `diskops-scan-progress`, wynik: `diskops-scan-done`. */
-export const diskopsScan = (roots: string[]) => invoke<void>('diskops_scan', { roots })
+/** `keep`: grupy z poprzedniego wyniku, które zostają (przeskanowanie tylko zmienionych katalogów). */
+export const diskopsScan = (roots: string[], keep?: ScanGroup[]) => invoke<void>('diskops_scan', { roots, keep: keep ?? null })
 export const diskopsScanCancel = () => invoke<void>('diskops_scan_cancel')
 type Res<T> = { Ok?: T; Err?: string }
 /** Stan po stronie programu: skan i przenoszenie trwają niezależnie od widoku, więc po powrocie (lub przeładowaniu okna) interfejs pyta, co się dzieje. */
-export type DiskState = { scanning: boolean; scanEvent: ScanEvent | null; scanDone: Res<ScanGroup[]> | null; running: boolean; opEvent: DiskEvent | null; opDone: Res<DiskReport> | null }
+export type DiskState = { scanning: boolean; scanPaused?: boolean; paused?: boolean; scanEvent: ScanEvent | null; scanDone: Res<ScanGroup[]> | null; running: boolean; opEvent: DiskEvent | null; opDone: Res<DiskReport> | null }
 export const diskopsState = () => invoke<DiskState>('diskops_state')
 export const diskopsAck = (kind: 'scan' | 'op') => invoke<void>('diskops_ack', { kind })
+
+/** Pauza i wznowienie skanu (przerwanie: `diskopsScanCancel`). */
+export const diskopsScanControl = (cmd: 'pause' | 'resume') => invoke<void>('diskops_scan_control', { cmd })
+
+/* Zapis stanu na dysk: po wyłączeniu komputera lub programu pracę można wznowić. */
+export type SessionInfo = { savedAt: number; stage: 'scan' | 'select' | 'run'; roots: string[]; groups: number; opsTotal: number; opsDone: number; bytesDone: number; missing: string[] }
+export type ChangedDir = { path: string; status: 'missing' | 'changed' }
+export type Resumed = { kind: 'scan' | 'select' | 'run'; roots: string[]; groups: ScanGroup[]; ui: unknown; changed: ChangedDir[]; journal: string }
+/** Zapisuje wybory z interfejsu (zaznaczenia, kopie, które zostają, miejsce docelowe). */
+export const diskopsSessionSave = (ui: unknown) => invoke<void>('diskops_session_save', { ui })
+export const diskopsSessionInfo = () => invoke<SessionInfo | null>('diskops_session_info')
+export const diskopsSessionResume = () => invoke<Resumed>('diskops_session_resume')
+export const diskopsSessionDiscard = () => invoke<void>('diskops_session_discard')

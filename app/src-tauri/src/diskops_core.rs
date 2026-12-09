@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::diskops_store::{self as store, DoneRec, HashCache, OpRec};
+
 pub const CHUNK: usize = 1 << 20;
 pub const QUARANTINE: &str = "_FIBO_do_usuniecia";
 
@@ -45,7 +47,7 @@ pub enum DriveKind {
     Network,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Op {
     pub source: String,
     /// Katalog, który zostaje (kopia o tej samej zawartości).
@@ -53,7 +55,7 @@ pub struct Op {
     pub action: Action,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
     pub dest_dir: Option<String>,
@@ -106,6 +108,12 @@ pub trait Env {
     fn retries(&self) -> (u32, Duration) {
         (120, Duration::from_secs(5))
     }
+    /// Wznowienie: co dziennik wie o operacji o tym numerze (None: zaczynamy od zera).
+    fn resume_op(&self, _i: usize, _src: &str) -> Option<OpRec> {
+        None
+    }
+    /// Trwały zapis kroku (plan, plik skopiowany i zweryfikowany, wynik operacji).
+    fn checkpoint(&self, _rec: serde_json::Value) {}
 }
 
 pub fn now() -> i64 {
@@ -193,7 +201,12 @@ fn gate(ctl: &Ctl) -> Result<(), String> {
 }
 
 /// Podpis całego drzewa: ścieżki względne, rozmiary i sumy plików. Dwa katalogi mają ten sam podpis tylko wtedy, gdy są identyczne.
-pub fn tree_hash(dir: &Path, ctl: &Ctl, mut progress: impl FnMut(u64)) -> Result<String, String> {
+pub fn tree_hash(dir: &Path, ctl: &Ctl, progress: impl FnMut(u64)) -> Result<String, String> {
+    tree_hash_with(dir, ctl, progress, None)
+}
+
+/// To samo, ale sumy plików, które nie zmieniły rozmiaru ani czasu od ostatniego odczytu, bierze z pamięci (tylko skan: porównania przed usunięciem zawsze czytają pliki).
+pub fn tree_hash_with(dir: &Path, ctl: &Ctl, mut progress: impl FnMut(u64), cache: Option<&HashCache>) -> Result<String, String> {
     let tree = walk_tree(dir).map_err(|e| e.to_string())?;
     if !tree.odd.is_empty() {
         return Err(format!("katalog zawiera dowiązania lub elementy specjalne: {}", tree.odd[0].display()));
@@ -206,7 +219,27 @@ pub fn tree_hash(dir: &Path, ctl: &Ctl, mut progress: impl FnMut(u64)) -> Result
         h.update([b'\n']);
     }
     for f in &files {
-        let sum = hash_file(&dir.join(&f.rel), ctl, &mut progress)?;
+        let path = dir.join(&f.rel);
+        let key = path.display().to_string();
+        let cached = cache.and_then(|c| c.get(&key, f.size, f.modified));
+        let sum = match cached {
+            Some(s) => {
+                gate(ctl)?;
+                progress(f.size);
+                s
+            }
+            None => {
+                let s = hash_file(&path, ctl, &mut progress)?;
+                // Zapamiętujemy tylko, gdy plik nie zmienił się w trakcie czytania.
+                if let (Some(c), Ok(md)) = (cache, fs::metadata(&path)) {
+                    let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+                    if md.len() == f.size && mt == f.modified {
+                        c.put(&key, f.size, f.modified, &s);
+                    }
+                }
+                s
+            }
+        };
         h.update(f.rel.to_string_lossy().replace('\\', "/").as_bytes());
         h.update([0]);
         h.update(f.size.to_le_bytes());
@@ -478,6 +511,8 @@ pub struct Report {
     pub bytes_done: u64,
     pub freed: u64,
     pub dry_run: bool,
+    /// Dysk zniknął w trakcie: częściowe kopie zostały, stan jest zapisany i pracę można wznowić.
+    pub resumable: bool,
 }
 
 struct Progress<'a> {
@@ -511,13 +546,30 @@ fn jlog(env: &dyn Env, mut v: serde_json::Value) {
 
 /// Uruchamia operacje. Najpierw sprawdza wszystko (preflight); przy błędzie nie zmienia niczego.
 pub fn run(env: &dyn Env, ctl: &Ctl, ops: &[Op], opt: &Options) -> Result<Report, String> {
-    let (checks, _space, _need) = preflight(env, ops, opt);
+    // Wznowienie: operacje zakończone przed wyłączeniem programu pomijamy (ich źródła już nie ma), niedokończone kontynuujemy.
+    let recs: Vec<Option<OpRec>> = ops.iter().enumerate().map(|(i, o)| env.resume_op(i, &o.source).filter(|r| r.src == o.source)).collect();
+    let resumed = recs.iter().any(|r| r.is_some());
+    let pending: Vec<Op> = ops.iter().zip(&recs).filter(|(_, r)| r.as_ref().map_or(true, |r| r.done.is_none())).map(|(o, _)| o.clone()).collect();
+    let (mut checks, _space, _need) = preflight(env, &pending, opt);
+    if resumed {
+        // Część danych jest już w miejscu docelowym, więc „brak miejsca” liczone od zera byłoby zbyt surowe.
+        for c in checks.iter_mut().filter(|c| c.title == "Miejsce w miejscu docelowym" && c.level == "err") {
+            c.level = "warn".into();
+        }
+    }
     if let Some(c) = checks.iter().find(|c| c.level == "err") {
         jlog(env, serde_json::json!({"op": "odmowa", "powod": c.title, "tekst": c.text}));
         return Err(format!("{}: {}", c.title, c.text));
     }
-    jlog(env, serde_json::json!({"op": "start", "ilosc": ops.len(), "tryb_probny": opt.dry_run}));
-    let sizes: Vec<(u64, u64)> = ops.iter().map(|o| dir_size(Path::new(&o.source)).unwrap_or((0, 0))).collect();
+    jlog(env, serde_json::json!({"op": if resumed { "wznowienie" } else { "start" }, "ilosc": ops.len(), "tryb_probny": opt.dry_run}));
+    let sizes: Vec<(u64, u64)> = ops
+        .iter()
+        .zip(&recs)
+        .map(|(o, r)| match r.as_ref().and_then(|r| r.done.as_ref()) {
+            Some(d) => (d.bytes, d.files),
+            None => dir_size(Path::new(&o.source)).unwrap_or((0, 0)),
+        })
+        .collect();
     let mut p = Progress {
         env,
         ev: Event {
@@ -539,9 +591,21 @@ pub fn run(env: &dyn Env, ctl: &Ctl, ops: &[Op], opt: &Options) -> Result<Report
         p.ev.leaf = leaf.clone();
         p.ev.phase = "copy".into();
         p.push(true);
-        let res = one(env, ctl, o, opt, &leaf, &mut p);
+        let res = match recs[i].as_ref().and_then(|r| r.done.as_ref()) {
+            Some(d) => {
+                jlog(env, serde_json::json!({"op": "pominieto_zrobione_wczesniej", "zrodlo": o.source}));
+                p.ev.copied += d.bytes;
+                p.ev.verified += d.bytes;
+                Ok(OpResult { source: o.source.clone(), dest: d.dest.clone(), status: d.status.clone(), bytes: d.bytes, files: d.files, message: format!("{} (zrobione przed wznowieniem)", d.message) })
+            }
+            None => one(env, ctl, o, opt, &leaf, &mut p, i, recs[i].as_ref()),
+        };
+        let fresh = recs[i].as_ref().map_or(true, |r| r.done.is_none());
         match res {
             Ok(r) => {
+                if fresh && !opt.dry_run {
+                    env.checkpoint(store::rec_done(i, &DoneRec { status: r.status.clone(), message: r.message.clone(), bytes: r.bytes, files: r.files, dest: r.dest.clone() }));
+                }
                 report.bytes_done += r.bytes;
                 if r.status == "done" && !opt.dry_run {
                     report.freed += if opt.after_move == After::Keep && o.action == Action::Move { 0 } else { r.bytes };
@@ -556,8 +620,19 @@ pub fn run(env: &dyn Env, ctl: &Ctl, ops: &[Op], opt: &Options) -> Result<Report
                 report.results.push(OpResult { source: o.source.clone(), status: "skipped".into(), message: "przerwano przez użytkownika, oryginał nietknięty".into(), ..Default::default() });
                 break;
             }
+            Err(e) if e.starts_with(UNAVAILABLE) => {
+                // Dysk zniknął: nie kasujemy niczego, stan zostaje zapisany i kolejnych operacji nie zaczynamy.
+                jlog(env, serde_json::json!({"op": "dysk_niedostepny", "zrodlo": o.source, "tekst": e}));
+                report.aborted = true;
+                report.resumable = true;
+                report.results.push(OpResult { source: o.source.clone(), status: "skipped".into(), message: format!("{e}. Zapisano postęp, można wznowić po podłączeniu dysku."), ..Default::default() });
+                break;
+            }
             Err(e) => {
                 jlog(env, serde_json::json!({"op": "blad", "zrodlo": o.source, "tekst": e}));
+                if !opt.dry_run {
+                    env.checkpoint(store::rec_done(i, &DoneRec { status: "failed".into(), message: e.clone(), bytes: 0, files: 0, dest: None }));
+                }
                 report.results.push(OpResult { source: o.source.clone(), status: "failed".into(), message: e, ..Default::default() });
             }
         }
@@ -567,6 +642,9 @@ pub fn run(env: &dyn Env, ctl: &Ctl, ops: &[Op], opt: &Options) -> Result<Report
     jlog(env, serde_json::json!({"op": "koniec", "przerwano": report.aborted, "bajty": report.bytes_done}));
     Ok(report)
 }
+
+/// Przedrostek błędu „dysk lub połączenie nie wróciły mimo ponawiania”: praca jest zatrzymywana bez sprzątania, żeby dało się ją wznowić.
+pub const UNAVAILABLE: &str = "niedostępny: ";
 
 /// Ponawia czynność po błędzie wejścia/wyjścia (np. zerwane połączenie z dyskiem sieciowym). Błąd „przerwano” wraca od razu.
 fn retry<T>(env: &dyn Env, p: &mut Progress, ctl: &Ctl, what: &str, mut f: impl FnMut(&mut Progress) -> Result<T, String>) -> Result<T, String> {
@@ -587,7 +665,7 @@ fn retry<T>(env: &dyn Env, p: &mut Progress, ctl: &Ctl, what: &str, mut f: impl 
             Err(e) => {
                 n += 1;
                 if n > max {
-                    return Err(format!("{what}: {e}"));
+                    return Err(format!("{UNAVAILABLE}{what}: {e}"));
                 }
                 p.ev.phase = "offline".into();
                 p.ev.message = e.clone();
@@ -603,7 +681,8 @@ fn retry<T>(env: &dyn Env, p: &mut Progress, ctl: &Ctl, what: &str, mut f: impl 
     }
 }
 
-fn one(env: &dyn Env, ctl: &Ctl, o: &Op, opt: &Options, leaf: &str, p: &mut Progress) -> Result<OpResult, String> {
+#[allow(clippy::too_many_arguments)]
+fn one(env: &dyn Env, ctl: &Ctl, o: &Op, opt: &Options, leaf: &str, p: &mut Progress, idx: usize, prior: Option<&OpRec>) -> Result<OpResult, String> {
     let (src, keeper) = (Path::new(&o.source), Path::new(&o.keeper));
     let tree = walk_tree(src).map_err(|e| e.to_string())?;
     if let Some(x) = tree.odd.first() {
@@ -622,12 +701,39 @@ fn one(env: &dyn Env, ctl: &Ctl, o: &Op, opt: &Options, leaf: &str, p: &mut Prog
         return Ok(res);
     }
     if o.action == Action::Move {
-        let dest = unique_dir(Path::new(opt.dest_dir.as_deref().unwrap()), leaf);
+        let dest_root = Path::new(opt.dest_dir.as_deref().unwrap());
+        let plan: Vec<(String, u64, i64)> = files.iter().map(|f| (store::rel_key(&f.rel), f.size, f.modified)).collect();
+        // Katalog z poprzedniego uruchomienia można użyć ponownie tylko wtedy, gdy jest nasz (zapisany w dzienniku, wewnątrz folderu docelowego) i ma zapisany plan.
+        let prior = prior.filter(|r| r.plan.is_some()).filter(|r| r.dest.as_deref().map_or(false, |d| is_inside(Path::new(d), dest_root) && norm(Path::new(d)) != norm(dest_root)));
+        if let Some(r) = prior {
+            let old = PathBuf::from(r.dest.as_deref().unwrap());
+            if r.plan.as_ref() != Some(&plan) {
+                // Źródło zmieniło się od chwili, gdy zaczęliśmy: nie ufamy zapisanym sumom, nic nie przenosimy, zostawiamy oryginał i kasujemy tylko własną, niepełną kopię.
+                let _ = fs::remove_dir_all(&old);
+                jlog(env, serde_json::json!({"op": "zrodlo_zmienione_po_wznowieniu", "zrodlo": o.source, "cel": old.display().to_string()}));
+                res.status = "changed".into();
+                res.bytes = 0;
+                res.message = "zmienione od poprzedniego uruchomienia (inne pliki, rozmiary lub czasy), pominięto: przeskanuj ten katalog ponownie".into();
+                return Ok(res);
+            }
+        }
+        let dest = match prior {
+            Some(r) if Path::new(r.dest.as_deref().unwrap()).is_dir() => PathBuf::from(r.dest.as_deref().unwrap()),
+            _ => unique_dir(dest_root, leaf),
+        };
         fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         res.dest = Some(dest.display().to_string());
-        // Katalog docelowy jest nowy (unique_dir), więc w razie przerwania lub błędu można go w całości usunąć: nic cudzego tam nie ma.
-        let r = move_tree(env, ctl, src, &dest, &files, &dirs, p, bytes, &mut res, o);
+        let prior = prior.filter(|r| r.dest.as_deref().map(|d| norm(Path::new(d))) == Some(norm(&dest)));
+        if prior.is_none() {
+            env.checkpoint(store::rec_op(idx, &o.source, &dest.display().to_string()));
+            env.checkpoint(store::rec_plan(idx, &plan));
+        } else {
+            jlog(env, serde_json::json!({"op": "wznowienie_kopiowania", "zrodlo": o.source, "cel": dest.display().to_string()}));
+        }
+        // Katalog docelowy jest nasz (nowy albo zapisany w dzienniku), więc w razie przerwania lub błędu można go w całości usunąć: nic cudzego tam nie ma.
+        let r = move_tree(env, ctl, src, &dest, &files, &dirs, p, bytes, &mut res, o, idx, prior);
         match r {
+            Err(e) if e.starts_with(UNAVAILABLE) => return Err(e),
             Err(e) => {
                 let _ = fs::remove_dir_all(&dest);
                 jlog(env, serde_json::json!({"op": "sprzatanie_celu", "cel": dest.display().to_string(), "powod": e}));
@@ -676,7 +782,7 @@ fn one(env: &dyn Env, ctl: &Ctl, o: &Op, opt: &Options, leaf: &str, p: &mut Prog
 }
 
 #[allow(clippy::too_many_arguments)]
-fn move_tree(env: &dyn Env, ctl: &Ctl, src: &Path, dest: &Path, files: &[FileEntry], dirs: &[PathBuf], p: &mut Progress, bytes: u64, res: &mut OpResult, o: &Op) -> Result<bool, String> {
+fn move_tree(env: &dyn Env, ctl: &Ctl, src: &Path, dest: &Path, files: &[FileEntry], dirs: &[PathBuf], p: &mut Progress, bytes: u64, res: &mut OpResult, o: &Op, idx: usize, prior: Option<&OpRec>) -> Result<bool, String> {
     for d in dirs {
         fs::create_dir_all(dest.join(d)).map_err(|e| e.to_string())?;
     }
@@ -684,6 +790,28 @@ fn move_tree(env: &dyn Env, ctl: &Ctl, src: &Path, dest: &Path, files: &[FileEnt
     for f in files {
         let (from, to) = (src.join(&f.rel), dest.join(&f.rel));
         let (c0, v0) = (p.ev.copied, p.ev.verified);
+        let key = store::rel_key(&f.rel);
+        // Plik skopiowany i zweryfikowany przed wyłączeniem programu: źródło musi mieć ten sam rozmiar i czas (plan już to sprawdził),
+        // a kopia w celu ma ten sam rozmiar i tę samą sumę SHA-256, którą zapisano. Inaczej kopiujemy od nowa.
+        if let Some(pr) = prior.and_then(|r| r.files.get(&key)) {
+            if pr.size == f.size && pr.mtime == f.modified && fs::metadata(&to).map(|m| m.len() == f.size).unwrap_or(false) {
+                match hash_file(&to, ctl, |n| {
+                    p.ev.verified += n;
+                    p.push(false)
+                }) {
+                    Ok(h) if h == pr.sha => {
+                        p.ev.copied = c0 + f.size;
+                        p.ev.verified = v0 + f.size;
+                        p.push(false);
+                        jlog(env, serde_json::json!({"op": "plik_juz_skopiowany", "do": to.display().to_string(), "rozmiar": f.size, "sha256": h}));
+                        continue;
+                    }
+                    Err(e) if e == "przerwano" => return Err(e),
+                    _ => jlog(env, serde_json::json!({"op": "kopia_z_poprzedniego_razu_niezgodna", "do": to.display().to_string()})),
+                }
+                p.ev.verified = v0;
+            }
+        }
         let sum = retry(env, p, ctl, &format!("kopiowanie {}", from.display()), |p| {
             // Po błędzie licznik wraca do stanu sprzed pliku, bo plik jest kopiowany od nowa.
             p.ev.copied = c0;
@@ -707,6 +835,7 @@ fn move_tree(env: &dyn Env, ctl: &Ctl, src: &Path, dest: &Path, files: &[FileEnt
             jlog(env, serde_json::json!({"op": "blad_kopii", "plik": from.display().to_string(), "tekst": e}));
             e
         })?;
+        env.checkpoint(store::rec_file(idx, &key, f.size, f.modified, &sum));
         jlog(env, serde_json::json!({"op": "plik", "z": from.display().to_string(), "do": to.display().to_string(), "rozmiar": f.size, "sha256": sum}));
     }
     // Czy źródło nie zmieniło się w trakcie kopiowania (nowe pliki, inne rozmiary)?
@@ -751,7 +880,7 @@ fn release(env: &dyn Env, src: &Path) -> Result<String, String> {
 
 /* ===== Skan duplikatów katalogów po ścieżkach (bez biblioteki) ===== */
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanGroup {
     /// Skrót zawartości: stabilny identyfikator grupy.
@@ -838,6 +967,11 @@ fn signature(dir: &Path, whole_drive: bool, ctl: &Ctl, infos: &mut Vec<DirInfo>,
 /// Szuka identycznych katalogów w podanych miejscach (dyski lub foldery). Nic nie zmienia. Kandydaci z tym samym podpisem
 /// są potwierdzani sumami SHA-256 wszystkich plików, więc w wyniku są tylko katalogi o identycznej zawartości.
 pub fn scan_duplicates(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEvent)) -> Result<Vec<ScanGroup>, String> {
+    scan_duplicates_cached(roots, ctl, emit, None)
+}
+
+/// Jak `scan_duplicates`, ale z pamięcią sum: po wyłączeniu programu skan wznawia się bez ponownego czytania plików, które się nie zmieniły.
+pub fn scan_duplicates_cached(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEvent), cache: Option<&HashCache>) -> Result<Vec<ScanGroup>, String> {
     let mut infos = Vec::new();
     let mut ev = ScanEvent { phase: "walk".into(), ..Default::default() };
     for r in roots {
@@ -864,20 +998,37 @@ pub fn scan_duplicates(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEvent)) 
         for &i in g {
             ev.current = infos[i].path.display().to_string();
             let mut last = ev.done;
-            let h = match tree_hash(&infos[i].path, ctl, |n| {
-                done += n;
-                ev.done = done;
-                if done - last > 64 << 20 {
-                    last = done;
-                    emit(&ev);
-                }
-            }) {
+            let h = match tree_hash_with(
+                &infos[i].path,
+                ctl,
+                |n| {
+                    done += n;
+                    ev.done = done;
+                    if done - last > 64 << 20 {
+                        last = done;
+                        emit(&ev);
+                    }
+                },
+                cache,
+            ) {
                 Ok(h) => h,
                 Err(e) if e == "przerwano" => return Err(e),
-                Err(_) => continue, // nieczytelny lub z dowiązaniami: bez ryzyka pomijamy
+                Err(_) => {
+                    // Dysk mógł zniknąć w trakcie: wtedy nie udajemy, że skan się udał (zostaje zapisany postęp i sumy).
+                    if let Some(gone) = roots.iter().find(|r| !r.is_dir()) {
+                        if let Some(c) = cache {
+                            c.flush();
+                        }
+                        return Err(format!("Dysk lub folder przestał być dostępny: {}. Postęp jest zapisany, można wznowić po jego podłączeniu.", gone.display()));
+                    }
+                    continue; // nieczytelny lub z dowiązaniami: bez ryzyka pomijamy
+                }
             };
             confirmed.entry(format!("{}:{h}", infos[i].sig)).or_default().push(i);
         }
+    }
+    if let Some(c) = cache {
+        c.flush();
     }
     let mut groups: Vec<(String, Vec<usize>)> = confirmed.into_iter().filter(|(_, v)| v.len() > 1).collect();
     // Katalogi zagnieżdżone w powielonym katalogu (podfoldery kopii) nie są osobnymi duplikatami.
@@ -906,6 +1057,41 @@ pub fn scan_duplicates(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEvent)) 
     ev.phase = "done".into();
     emit(&ev);
     Ok(out)
+}
+
+/// Stan katalogu z wyniku skanu po wznowieniu: ok, brak (dysk lub folder niedostępny) albo zmieniony (inny zestaw plików, rozmiar lub czas niż przy liczeniu sum).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Changed {
+    pub path: String,
+    /// missing, changed
+    pub status: String,
+}
+
+/// Sprawdza tylko metadane (bez czytania plików): każdy plik katalogu musi mieć w pamięci sum wpis o tym samym rozmiarze i czasie modyfikacji,
+/// a w pamięci nie może być plików, których już nie ma, ani plików nowych. Zwraca tylko katalogi, które się nie zgadzają.
+pub fn revalidate(groups: &[ScanGroup], cache: &HashCache) -> Vec<Changed> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for g in groups {
+        for m in &g.members {
+            if !seen.insert(m.clone()) {
+                continue;
+            }
+            let dir = Path::new(m);
+            if !dir.is_dir() {
+                out.push(Changed { path: m.clone(), status: "missing".into() });
+                continue;
+            }
+            let ok = match walk_files(dir) {
+                Err(_) => false,
+                Ok(files) => files.len() as u64 == g.files && files.iter().map(|f| f.size).sum::<u64>() == g.bytes && files.iter().all(|f| cache.get(&dir.join(&f.rel).display().to_string(), f.size, f.modified).is_some()),
+            };
+            if !ok {
+                out.push(Changed { path: m.clone(), status: "changed".into() });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1199,5 +1385,194 @@ mod tests {
         assert_eq!(check_space(100, 50).level, "err");
         assert_eq!(check_space(100, 100 + 5).level, "warn");
         assert_eq!(check_space(100, 100 + 20_000_000_000).level, "ok");
+    }
+
+    /* ---------- wznowienie po wyłączeniu programu ---------- */
+
+    /// Środowisko z dziennikiem w pamięci. `crash_after`: po tylu zapisanych plikach „zanika prąd” (panika, bez żadnego sprzątania).
+    struct R {
+        inner: T,
+        journal: RefCell<Vec<serde_json::Value>>,
+        resume: std::collections::HashMap<usize, OpRec>,
+        crash_after: Option<usize>,
+    }
+    impl R {
+        fn new(prior: &[serde_json::Value], crash_after: Option<usize>) -> R {
+            R { inner: T::new(DriveKind::Fixed), journal: RefCell::new(prior.to_vec()), resume: store::replay(prior), crash_after }
+        }
+    }
+    impl Env for R {
+        fn emit(&self, e: &Event) {
+            self.inner.emit(e)
+        }
+        fn log(&self, l: &str) {
+            self.inner.log(l)
+        }
+        fn is_locked(&self, p: &Path) -> bool {
+            self.inner.is_locked(p)
+        }
+        fn drive_kind(&self, p: &Path) -> DriveKind {
+            self.inner.drive_kind(p)
+        }
+        fn free_space(&self, p: &Path) -> Option<u64> {
+            self.inner.free_space(p)
+        }
+        fn trash(&self, p: &Path) -> Result<(), String> {
+            self.inner.trash(p)
+        }
+        fn retries(&self) -> (u32, Duration) {
+            self.inner.retries()
+        }
+        fn resume_op(&self, i: usize, _src: &str) -> Option<OpRec> {
+            self.resume.get(&i).cloned()
+        }
+        fn checkpoint(&self, rec: serde_json::Value) {
+            self.journal.borrow_mut().push(rec);
+            if let Some(n) = self.crash_after {
+                if self.journal.borrow().iter().filter(|r| r["t"] == "file").count() >= n {
+                    panic!("zanik prądu");
+                }
+            }
+        }
+    }
+    fn mk3(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("a.jpg"), vec![1u8; 2_000_000]).unwrap();
+        fs::write(dir.join("b.jpg"), vec![2u8; 1_000_000]).unwrap();
+        fs::write(dir.join("c.jpg"), b"ccc").unwrap();
+    }
+    /// Uruchamia z awarią po `n` plikach i zwraca dziennik, który zostałby na dysku.
+    fn crash_run(ops: &[Op], opt: &Options, n: usize) -> Vec<serde_json::Value> {
+        let env = R::new(&[], Some(n));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&env, &Ctl::default(), ops, opt)));
+        assert!(r.is_err(), "awaria miała przerwać pracę");
+        let j = env.journal.borrow().clone();
+        j
+    }
+
+    #[test]
+    fn resume_after_crash_copies_only_what_is_missing_and_releases_source() {
+        let r = tmp("wzn1");
+        let (s, k, d) = (r.join("kopia"), r.join("orig"), r.join("cel"));
+        mk3(&s);
+        mk3(&k);
+        let ops = [mv(&s, &k)];
+        let opt = opts(Some(&d), After::Trash, false);
+        let journal = crash_run(&ops, &opt, 2);
+        assert!(s.exists(), "po awarii źródło jest nietknięte");
+        assert_eq!(journal.iter().filter(|r| r["t"] == "file").count(), 2);
+        let env = R::new(&journal, None);
+        let rep = run(&env, &Ctl::default(), &ops, &opt).unwrap();
+        assert_eq!(rep.results[0].status, "done", "{:?}", rep.results);
+        assert!(!s.exists(), "źródło zwolnione dopiero po pełnej weryfikacji");
+        assert_eq!(tree_hash(&k, &Ctl::default(), |_| {}).unwrap(), tree_hash(&d.join("kopia"), &Ctl::default(), |_| {}).unwrap());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "nie powstał drugi katalog docelowy");
+        let lines = env.inner.lines.borrow();
+        assert_eq!(lines.iter().filter(|l| l.contains("plik_juz_skopiowany")).count(), 2);
+        assert_eq!(lines.iter().filter(|l| l.contains("\"op\":\"plik\"")).count(), 1, "tylko brakujący plik kopiowany od nowa");
+    }
+
+    #[test]
+    fn resume_skips_source_changed_since_and_keeps_original() {
+        let r = tmp("wzn2");
+        let (s, k, d) = (r.join("kopia"), r.join("orig"), r.join("cel"));
+        mk3(&s);
+        mk3(&k);
+        let ops = [mv(&s, &k)];
+        let opt = opts(Some(&d), After::Trash, false);
+        let journal = crash_run(&ops, &opt, 1);
+        fs::write(s.join("b.jpg"), vec![9u8; 1_000_001]).unwrap(); // plik zmieniony, gdy program był wyłączony
+        let env = R::new(&journal, None);
+        let rep = run(&env, &Ctl::default(), &ops, &opt).unwrap();
+        assert_eq!(rep.results[0].status, "changed");
+        assert!(s.join("b.jpg").exists() && s.join("a.jpg").exists(), "oryginał nietknięty");
+        assert!(env.inner.trashed.borrow().is_empty());
+        assert!(!d.join("kopia").exists(), "niepełna kopia własna posprzątana");
+    }
+
+    #[test]
+    fn resume_rechecks_earlier_copy_and_recopies_when_it_is_damaged() {
+        let r = tmp("wzn3");
+        let (s, k, d) = (r.join("kopia"), r.join("orig"), r.join("cel"));
+        mk3(&s);
+        mk3(&k);
+        let ops = [mv(&s, &k)];
+        let opt = opts(Some(&d), After::Keep, false);
+        let journal = crash_run(&ops, &opt, 1);
+        let target = d.join("kopia/a.jpg");
+        let mut bad = fs::read(&target).unwrap();
+        bad[100] ^= 0xff; // ten sam rozmiar, inna zawartość
+        fs::write(&target, bad).unwrap();
+        let env = R::new(&journal, None);
+        let rep = run(&env, &Ctl::default(), &ops, &opt).unwrap();
+        assert_eq!(rep.results[0].status, "done");
+        assert!(env.inner.lines.borrow().iter().any(|l| l.contains("kopia_z_poprzedniego_razu_niezgodna")));
+        assert_eq!(tree_hash(&s, &Ctl::default(), |_| {}).unwrap(), tree_hash(&d.join("kopia"), &Ctl::default(), |_| {}).unwrap());
+    }
+
+    #[test]
+    fn resume_skips_finished_operations_whose_source_is_gone() {
+        let r = tmp("wzn4");
+        let (s1, s2, k, d) = (r.join("k1"), r.join("k2"), r.join("orig"), r.join("cel"));
+        mk3(&s1);
+        mk3(&s2);
+        mk3(&k);
+        let ops = [mv(&s1, &k), mv(&s2, &k)];
+        let opt = opts(Some(&d), After::Trash, false);
+        let journal = crash_run(&ops, &opt, 4); // 3 pliki pierwszej operacji + 1 drugiej
+        assert!(!s1.exists() && s2.exists());
+        assert!(journal.iter().any(|r| r["t"] == "opdone" && r["i"] == 0));
+        let env = R::new(&journal, None);
+        let rep = run(&env, &Ctl::default(), &ops, &opt).unwrap();
+        assert_eq!(rep.results.len(), 2);
+        assert!(rep.results.iter().all(|x| x.status == "done"), "{:?}", rep.results);
+        assert!(rep.results[0].message.contains("przed wznowieniem"));
+        assert!(!s2.exists());
+        assert_eq!(env.inner.trashed.borrow().len(), 1, "druga operacja zwolniła swoje źródło, pierwsza nie była powtarzana");
+    }
+
+    #[test]
+    fn revalidate_flags_only_changed_or_missing_dirs_and_scan_reuses_cache() {
+        let r = tmp("rewal");
+        let st = r.join("stan");
+        let (a, b, c) = (r.join("a"), r.join("b"), r.join("c"));
+        for x in [&a, &b, &c] {
+            mk3(x);
+        }
+        let cache = HashCache::open(&st.join("h.jsonl")).unwrap();
+        let ctl = Ctl::default();
+        let g = scan_duplicates_cached(&[r.join("a"), r.join("b"), r.join("c")], &ctl, &|_| {}, Some(&cache)).unwrap();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].members.len(), 3);
+        assert!(cache.len() >= 9);
+        assert!(revalidate(&g, &cache).is_empty());
+        // po „restarcie” pamięć wraca z pliku i wynik skanu jest ten sam
+        drop(cache);
+        let cache = HashCache::open(&st.join("h.jsonl")).unwrap();
+        let g2 = scan_duplicates_cached(&[r.join("a"), r.join("b"), r.join("c")], &ctl, &|_| {}, Some(&cache)).unwrap();
+        assert_eq!(g2[0].id, g[0].id);
+        fs::write(b.join("c.jpg"), b"inna dlugosc").unwrap();
+        fs::remove_dir_all(&c).unwrap();
+        let mut ch = revalidate(&g, &cache);
+        ch.sort_by(|x, y| x.path.cmp(&y.path));
+        assert_eq!(ch.len(), 2);
+        assert_eq!((ch[0].path.as_str(), ch[0].status.as_str()), (b.to_str().unwrap(), "changed"));
+        assert_eq!((ch[1].path.as_str(), ch[1].status.as_str()), (c.to_str().unwrap(), "missing"));
+    }
+
+    #[test]
+    fn scan_pause_blocks_until_resumed() {
+        let r = tmp("pauza");
+        mk3(&r.join("a"));
+        mk3(&r.join("b"));
+        let ctl = std::sync::Arc::new(Ctl::default());
+        ctl.set(1);
+        let c2 = ctl.clone();
+        let root = r.clone();
+        let h = std::thread::spawn(move || scan_duplicates(&[root], &c2, &|_| {}));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!h.is_finished(), "wstrzymany skan stoi");
+        ctl.set(0);
+        assert_eq!(h.join().unwrap().unwrap().len(), 1);
     }
 }
