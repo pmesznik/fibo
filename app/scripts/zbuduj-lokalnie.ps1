@@ -1,19 +1,20 @@
-<#
+﻿<#
  Buduje instalator FIBO na tym komputerze (zamiast GitHub Actions) i opcjonalnie wgrywa go do Wydania.
  Odtwarza kroki z .github/workflows/build.yml: npm ci -> modele -> tauri build bez podpisu -> podpis
- kluczem lokalnym -> latest.json -> (opcjonalnie) Wydanie na GitHubie, zostają 3 najnowsze.
+ kluczem lokalnym -> latest.json -> (opcjonalnie) Wydanie na GitHubie, zostaja 3 najnowsze.
 
- Użycie (PowerShell, z dowolnego miejsca):
+ Uzycie (PowerShell, z dowolnego miejsca):
    .\app\scripts\zbuduj-lokalnie.ps1              # tylko buduje i podpisuje
    .\app\scripts\zbuduj-lokalnie.ps1 -Publikuj    # dodatkowo tworzy/aktualizuje Wydanie (wymaga: gh auth login)
- Klucz podpisu: plik wskazany w TAURI_SIGNING_PRIVATE_KEY_PATH albo domyślnie %USERPROFILE%\.tauri\fibo.key
- Hasło klucza: zmienna TAURI_SIGNING_PRIVATE_KEY_PASSWORD albo zostaniesz zapytany.
+ Klucz podpisu: plik wskazany w TAURI_SIGNING_PRIVATE_KEY_PATH albo domyslnie %USERPROFILE%\.tauri\fibo.key
+ Haslo klucza: zmienna TAURI_SIGNING_PRIVATE_KEY_PASSWORD albo zostaniesz zapytany.
 #>
 param(
   [switch]$Publikuj,
   [string]$Repo = 'pmesznik/fibo'
 )
-$ErrorActionPreference = 'Stop'
+# Continue: w PowerShell 5.1 stderr programow zewnetrznych przy 'Stop' przerywa skrypt. Bledy sprawdzamy sami (Sprawdz).
+$ErrorActionPreference = 'Continue'
 $app = Resolve-Path (Join-Path $PSScriptRoot '..')
 Set-Location $app
 
@@ -21,9 +22,9 @@ function Wymagaj($cmd, $podpowiedz) {
   if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { throw "Brak programu '$cmd'. $podpowiedz" }
 }
 function Krok($t) { Write-Host "`n=== $t ===" -ForegroundColor Cyan }
-function Sprawdz($t) { if ($LASTEXITCODE -ne 0) { throw "Krok nie powiódł się: $t (kod $LASTEXITCODE)" } }
+function Sprawdz($t) { if ($LASTEXITCODE -ne 0) { throw "Krok nie powiodl sie: $t (kod $LASTEXITCODE)" } }
 
-Krok 'Sprawdzanie narzędzi'
+Krok 'Sprawdzanie narzedzi'
 Wymagaj node 'Zainstaluj Node.js 22 LTS (nodejs.org).'
 Wymagaj npm 'Zainstaluj Node.js 22 LTS.'
 Wymagaj cargo 'Zainstaluj Rust (rustup.rs).'
@@ -32,7 +33,7 @@ if ($Publikuj) { Wymagaj gh 'Zainstaluj GitHub CLI (cli.github.com) i uruchom: g
 
 $keyPath = $env:TAURI_SIGNING_PRIVATE_KEY_PATH
 if (-not $keyPath) { $keyPath = Join-Path $env:USERPROFILE '.tauri\fibo.key' }
-if (-not (Test-Path $keyPath)) { throw "Nie znaleziono klucza podpisu: $keyPath. Zobacz BUDOWANIE_LOKALNE.md, część 'Klucz podpisu'." }
+if (-not (Test-Path $keyPath)) { throw "Nie znaleziono klucza podpisu: $keyPath. Zobacz BUDOWANIE_LOKALNE.md, czesc 'Klucz podpisu'." }
 
 $version = (Get-Content 'src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json).version
 $tag = "v$version"
@@ -40,31 +41,33 @@ Write-Host "Wersja z tauri.conf.json: $version"
 
 if ($Publikuj) {
   $branch = (git rev-parse --abbrev-ref HEAD).Trim()
-  if ($branch -ne 'main') { throw "Publikować można tylko z gałęzi main (jesteś na '$branch')." }
-  if (git status --porcelain) { throw 'Są niezapisane zmiany w repozytorium. Zatwierdź je lub cofnij przed publikacją.' }
+  if ($branch -ne 'main') { throw "Publikowac mozna tylko z galezi main (jestes na '$branch')." }
+  if (git status --porcelain) { throw 'Sa niezapisane zmiany w repozytorium. Zatwierdz je lub cofnij przed publikacja.' }
   git fetch origin main; Sprawdz 'git fetch'
   $lokalny = (git rev-parse HEAD).Trim(); $zdalny = (git rev-parse origin/main).Trim()
-  if ($lokalny -ne $zdalny) { throw 'Lokalny main różni się od origin/main. Uruchom: git pull (lub git push), potem spróbuj ponownie.' }
+  if ($lokalny -ne $zdalny) { throw 'Lokalny main rozni sie od origin/main. Uruchom: git pull (lub git push), potem sprobuj ponownie.' }
 }
 
-# Hasło klucza (nie zapisujemy go nigdzie)
+# Haslo klucza (nie zapisujemy go nigdzie)
 if (-not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
-  $sec = Read-Host 'Hasło do klucza podpisu (Enter, jeśli klucz bez hasła)' -AsSecureString
+  $sec = Read-Host 'Haslo do klucza podpisu (Enter, jesli klucz bez hasla)' -AsSecureString
   $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
 }
 
-Krok 'Instalacja zależności (npm ci)'
-npm ci --ignore-scripts; Sprawdz 'npm ci'
+Krok 'Instalacja zaleznosci (npm ci)'
+npm.cmd ci --ignore-scripts; Sprawdz 'npm ci'
 
 Krok 'Modele rozpoznawania twarzy'
 node scripts/fetch-models.mjs; Sprawdz 'fetch-models'
 
-# Budowanie bez klucza w środowisku, jak w workflow: kod zależności go nie widzi.
-Krok 'Budowanie instalatora (to potrwa kilka-kilkanaście minut)'
+# Budowanie bez klucza w srodowisku, jak w workflow: kod zaleznosci go nie widzi.
+Krok 'Budowanie instalatora (to potrwa kilka-kilkanascie minut)'
 $hasloTmp = $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
-npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'; Sprawdz 'tauri build'
+$cfg = Join-Path $env:TEMP 'fibo-bez-podpisu.json'
+[IO.File]::WriteAllText($cfg, '{"bundle":{"createUpdaterArtifacts":false}}')
+npx.cmd tauri build --config $cfg; Sprawdz 'tauri build'
 
 $dir = Join-Path $app 'src-tauri\target\release\bundle\nsis'
 $exeName = "FIBO_${version}_x64-setup.exe"
@@ -74,10 +77,10 @@ if (-not (Test-Path $exe)) { throw "Brak instalatora $exe" }
 Krok 'Podpis aktualizacji'
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $hasloTmp
 $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content $keyPath -Raw
-npx tauri signer sign $exe; Sprawdz 'tauri signer sign'
+npx.cmd tauri signer sign $exe; Sprawdz 'tauri signer sign'
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-if (-not (Test-Path "$exe.sig") -or (Get-Item "$exe.sig").Length -eq 0) { throw 'Podpis nie powstał' }
+if (-not (Test-Path "$exe.sig") -or (Get-Item "$exe.sig").Length -eq 0) { throw 'Podpis nie powstal' }
 
 Krok 'latest.json'
 if ($Publikuj) {
@@ -94,11 +97,11 @@ if ($Publikuj) {
   } else {
     gh release create $tag @pliki --repo $Repo --target main --title "FIBO $version" --generate-notes; Sprawdz 'gh release create'
   }
-  Krok 'Porządki: zostają 3 najnowsze wydania (tagi zostają)'
-  $stare = gh api "repos/$Repo/releases?per_page=100" --jq '[.[] | select(.draft == false and .published_at != null)] | sort_by(.published_at) | reverse | .[3:][] | "\(.id) \(.tag_name)"'
+  Krok 'Porzadki: zostaja 3 najnowsze wydania (tagi zostaja)'
+  $stare = gh api "repos/$Repo/releases?per_page=100" --jq '[.[] | select(.draft == false and .published_at != null)] | sort_by(.published_at) | reverse | .[3:][] | [.id, .tag_name] | @tsv'
   foreach ($w in $stare) {
     if (-not $w) { continue }
-    $id, $t = $w -split ' '
+    $id, $t = $w -split "`t"
     Write-Host "Usuwam stare wydanie $t"
     gh api -X DELETE "repos/$Repo/releases/$id" | Out-Null
   }
@@ -108,4 +111,4 @@ Krok 'GOTOWE'
 Write-Host "Instalator: $exe"
 Write-Host "Podpis:     $exe.sig"
 Write-Host "latest.json: $(Join-Path $dir 'latest.json')"
-if (-not $Publikuj) { Write-Host 'Nie publikowano. Aby wgrać do Wydania, uruchom ponownie z przełącznikiem -Publikuj.' }
+if (-not $Publikuj) { Write-Host 'Nie publikowano. Aby wgrac do Wydania, uruchom ponownie z przelacznikiem -Publikuj.' }
