@@ -458,6 +458,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
             {!finished && <ScanPulse ev={scanEv} running />}
             {scanEv?.current && !finished && <p className="muted mono scan-path" title={scanEv.current} style={{ fontSize: 12 }}><bdi>{scanEv.current}</bdi></p>}
             {!finished && groups.length > 0 && <div className="verdict ok" role="status" style={{ marginTop: 12 }}><span style={{ fontSize: 22 }}>✓</span><div><b>Już {groups.length} potwierdzonych grup (do odzyskania {fmtB(reclaim)}).</b><div className="muted">Nie musisz czekać na koniec skanu: te grupy możesz od razu przenieść lub usunąć.{prelim.length > 0 ? ` Kolejne ${prelim.length} czekają na sprawdzenie sum.` : ''}</div><button className="hook" style={{ marginTop: 8 }} onClick={() => setStep(3)}>Zobacz i działaj już teraz</button></div></div>}
+            {!finished && !walking && groups.length === 0 && <div className="verdict warn" role="status" style={{ marginTop: 12 }}><span style={{ fontSize: 22 }}>…</span><div><b>{prelim.length > 0 ? `Znaleziono ${prelim.length} wstępnych grup, jeszcze żadna nie jest potwierdzona.` : 'Na razie nie znaleziono żadnych podejrzanych katalogów.'}</b><div className="muted">{prelim.length > 0 ? 'Skan czyta najpierw katalogi o największym zysku, a grupa pojawia się na liście dopiero po sprawdzeniu wszystkich jej kopii. Procent liczy przeczytane dane, więc przy dużych katalogach długo nie widać nic nowego. To nie jest błąd.' : 'Jeśli skan skończy z tym samym wynikiem, na tym dysku nie ma zduplikowanych katalogów.'}</div>{prelim.length > 0 && <button className="hook" style={{ marginTop: 8 }} onClick={() => setStep(3)}>Zobacz wstępne grupy</button>}</div></div>}
             {finished && <><b>Gotowe: {groups.length} grup zduplikowanych katalogów.</b><div className="muted">Do odzyskania do {fmtB(reclaim)}, jeśli zostanie po jednej kopii.</div>
               <button className="primary" style={{ marginTop: 12, width: 'auto' }} onClick={() => setStep(3)}>Zobacz duplikaty</button></>}
           </div>
@@ -499,7 +500,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
         <div className="verdict warn" role="status"><span style={{ fontSize: 22 }}>!</span><div><b>Skan nie został dokończony, więc lista jest niepełna.</b><div className="muted">Poniższe grupy są potwierdzone i można nimi zająć się normalnie. Po powrocie do „Wybór dysku” zapisany skan (jeśli jest) można wznowić.</div></div></div>
       )}
       {scanning && prelim.length > 0 && (
-        <details className="sec">
+        <details className="sec" open={groups.length === 0}>
           <summary><b>Wstępne grupy: {prelim.length}</b> <span className="muted">(zgodne nazwy i rozmiary, sumy SHA-256 jeszcze nie sprawdzone, bez akcji)</span></summary>
           <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 13 }}>
             {prelim.slice(0, 40).map((g) => <li key={g.id}><span className="chip warn sm">wstępna</span> <span className="mono" title={g.members.join('\n')}><bdi>{leafOf(g.members[0])}</bdi></span> <span className="muted">· {g.members.length} katalogi · {fmtB(g.bytes)} · czeka na potwierdzenie</span></li>)}
