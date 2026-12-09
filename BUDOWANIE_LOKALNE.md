@@ -43,6 +43,7 @@ Z folderu `fibo`:
 ```powershell
 .\app\scripts\zbuduj-lokalnie.ps1             # tylko zbuduj i podpisz
 .\app\scripts\zbuduj-lokalnie.ps1 -Publikuj   # i wgraj do Wydania (tag vX.Y.Z, zostają 3 najnowsze)
+.\app\scripts\zbuduj-lokalnie.ps1 -BezBudowania -Publikuj   # instalator już zbudowany: tylko podpisz i wgraj (bez ponownego budowania)
 ```
 
 Albo dwuklik na `app\scripts\zbuduj-lokalnie.cmd` (dla publikacji uruchom z parametrem `publikuj`). Jeśli PowerShell zgłosi blokadę skryptów, użyj pliku `.cmd` (omija ją).
