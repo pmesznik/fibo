@@ -926,6 +926,14 @@ pub enum StepState {
     Skip(String),
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum BackupState {
+    Intent,
+    Done,
+    Skip(String),
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum Rec {
@@ -933,6 +941,10 @@ pub enum Rec {
     Amend { plan: Plan, at: i64 },
     Step { i: usize, st: StepState, at: i64 },
     Decision { i: usize, what: String, ans: String, at: i64 },
+    /// Kopia zapasowa jednego pliku (dysk, ścieżka źródła): zamiar, zrobione, pominięte.
+    Backup { disk: String, rel: String, st: BackupState, at: i64 },
+    /// Wszystkie kopie zapasowe sprawdzone ponownie (SHA-256) tuż przed pierwszą zmianą.
+    BackupVerified { files: usize, at: i64 },
     Halt { why: String, at: i64 },
     BatchDone { n: usize, at: i64 },
     Finished { at: i64 },
@@ -949,6 +961,8 @@ pub struct JournalState {
     pub steps: HashMap<usize, StepState>,
     pub finished: bool,
     pub halted: Option<String>,
+    pub backup: HashMap<Key, BackupState>,
+    pub backup_verified: bool,
 }
 
 impl Journal {
@@ -972,7 +986,7 @@ impl Journal {
         t.lines().filter_map(|l| serde_json::from_str::<Rec>(l).ok()).collect()
     }
     pub fn state(&self) -> JournalState {
-        let mut s = JournalState { plan: None, batch: String::new(), steps: HashMap::new(), finished: false, halted: None };
+        let mut s = JournalState { plan: None, batch: String::new(), steps: HashMap::new(), finished: false, halted: None, backup: HashMap::new(), backup_verified: false };
         for r in self.read() {
             match r {
                 Rec::Start { plan, batch, .. } => {
@@ -981,9 +995,16 @@ impl Journal {
                 }
                 Rec::Amend { plan, .. } => s.plan = Some(plan),
                 Rec::Step { i, st, .. } => {
+                    s.halted = None;
                     s.steps.insert(i, st);
                 }
                 Rec::Halt { why, .. } => s.halted = Some(why),
+                Rec::Backup { disk, rel, st, .. } => {
+                    s.backup.insert(Key { disk, rel }, st);
+                    s.backup_verified = false;
+                    s.halted = None;
+                }
+                Rec::BackupVerified { .. } => s.backup_verified = true,
                 Rec::Finished { .. } => s.finished = true,
                 _ => {}
             }
