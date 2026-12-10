@@ -45,6 +45,23 @@ fn index() -> &'static Index {
     })
 }
 
+/// Czy słowo (małe litery, bez polskich znaków) jest nazwą miejscowości ze słownika: do oceny nazw folderów.
+pub fn is_place_word(w: &str) -> bool {
+    static SET: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut s = std::collections::HashSet::new();
+        for p in &index().places {
+            for part in crate::geo_core::fold(p.name).split(|c: char| !c.is_alphanumeric()) {
+                if part.len() >= 4 {
+                    s.insert(part.to_string());
+                }
+            }
+        }
+        s
+    })
+    .contains(w)
+}
+
 /// Odległość w kilometrach (wzór haversine).
 fn km(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (la1, la2) = (a.0.to_radians(), b.0.to_radians());

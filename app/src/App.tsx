@@ -19,6 +19,7 @@ import { CheckDialog } from './CheckDialog'
 import { getClip, pasteEditToPhotos } from './editor/batch'
 import { Duplicates } from './Duplicates'
 import { DiskCleanup } from './DiskCleanup'
+import { PhotoGroups } from './PhotoGroups'
 import { UpdateDialog, useUpdater } from './Updater'
 import { exportSidecars, getSidecarEnabled, importSidecars, setSidecarEnabled } from './api'
 import {
@@ -64,7 +65,7 @@ import {
 const setCache = new WeakMap<number[], Set<number>>()
 const setOf = (a: number[]) => { let s = setCache.get(a); if (!s) { s = new Set(a); setCache.set(a, s) } return s }
 
-type Mode = 'library' | 'albums' | 'favs' | 'people' | 'dups' | 'disk' | 'map'
+type Mode = 'library' | 'albums' | 'favs' | 'people' | 'dups' | 'disk' | 'geo' | 'map'
 type Sort = 'date-desc' | 'date-asc' | 'name' | 'rating' | 'size' | 'custom'
 type Group = 'year' | 'month' | 'none'
 type Theme = 'auto' | 'light' | 'dark'
@@ -97,6 +98,7 @@ const TABS: { id: Mode; icon: typeof Images; label: string }[] = [
   { id: 'people', icon: Users, label: 'Osoby' },
   { id: 'dups', icon: Copy, label: 'Duplikaty' },
   { id: 'disk', icon: Save, label: 'Porządki' },
+  { id: 'geo', icon: Compare, label: 'Katalogi zdjęć' },
   { id: 'map', icon: MapPin, label: 'Mapa' },
 ]
 
@@ -168,6 +170,8 @@ export default function App() {
   useEffect(() => { if (mode === 'dups') setDupsSeen(true) }, [mode])
   const [diskSeen, setDiskSeen] = useState(false)
   const [diskBusy, setDiskBusy] = useState(false)
+  const [geoSeen, setGeoSeen] = useState(false)
+  useEffect(() => { if (mode === 'geo') setGeoSeen(true) }, [mode])
   useEffect(() => { if (mode === 'disk') setDiskSeen(true) }, [mode])
   const [drawer, setDrawer] = useState(false)
   const [query, setQuery] = useState('')
@@ -1804,6 +1808,13 @@ export default function App() {
         {diskSeen && (
           <div hidden={mode !== 'disk'}>
             <DiskCleanup locked={locked} say={say} onChanged={() => { reload() }} onBusy={setDiskBusy} />
+          </div>
+        )}
+
+        {/* Katalogowanie zdjęć zostaje zamontowane po pierwszym wejściu, żeby skan trwał w tle. */}
+        {geoSeen && (
+          <div hidden={mode !== 'geo'}>
+            <PhotoGroups say={say} />
           </div>
         )}
 
