@@ -449,9 +449,34 @@ pub fn run_execute(e: &Exec) -> Result<ExecOutcome, String> {
     Ok(ExecOutcome::Finished { done, skipped, renamed })
 }
 
+fn case_exists_key_same(plan: &Plan, i: usize, k: &Key) -> bool {
+    plan.steps.iter().any(|s| s.i == i && s.dst.as_ref() == Some(k))
+}
+
 fn do_move(e: &Exec, plan: &mut Plan, step: &Step, prev: Option<StepState>, st: &JournalState, skip: &dyn Fn(&str) -> Result<Flow, String>) -> Result<Flow, String> {
     let _ = st;
-    let dst0 = step.dst.clone().ok_or("krok bez celu")?;
+    let dst0 = if let Some(ok) = &step.rider_of {
+        // Plik towarzyszący jedzie za zdjęciem: tylko gdy zdjęcie jest już przeniesione, i pod jego (aktualną) nazwą.
+        let Some(o) = plan.steps.iter().find(|s| s.src == *ok).cloned() else { return skip("zdjęcia nie ma w planie") };
+        if e.journal.state().steps.get(&o.i) != Some(&StepState::Done) {
+            return skip("zdjęcie nie zostało przeniesione");
+        }
+        let od = o.dst.clone().ok_or("krok bez celu")?;
+        let Some(newn) = side_name(step.src.name(), o.src.name(), od.name()) else { return skip("nie da się ustalić nazwy obok zdjęcia") };
+        let nk = Key::new(&od.disk, &join_rel(&od.dir(), &newn));
+        if step.dst.as_ref() != Some(&nk) && !case_exists_key_same(plan, step.i, &nk) {
+            for s in plan.steps.iter_mut() {
+                if s.i == step.i {
+                    s.dst = Some(nk.clone());
+                }
+            }
+            plan.version += 1;
+            e.journal.append(&Rec::Amend { plan: plan.clone(), at: now() })?;
+        }
+        nk
+    } else {
+        step.dst.clone().ok_or("krok bez celu")?
+    };
     let (Some(sm), Some(dm)) = (e.live.mount(&step.src.disk), e.live.mount(&dst0.disk)) else {
         return Ok(Flow::Stop(ExecOutcome::Halted("Dysk niedostępny. Podłącz go i wznów.".into())));
     };
