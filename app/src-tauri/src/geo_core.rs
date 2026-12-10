@@ -121,9 +121,10 @@ pub fn date_from_name(name: &str, now_secs: i64) -> Option<i64> {
     // RRRR-MM-DD
     let mut i = 0;
     while i + 10 <= n {
-        let s = &name[i..i + 10].as_bytes();
+        // Bajty zamiast wycinania &str: okno 10 bajtów może kończyć się w środku polskiej litery (np. „ę”), a to wywołuje panikę.
+        let s = &b[i..i + 10];
         if s[4] == b'-' && s[7] == b'-' {
-            if let (Some(y), Some(mo), Some(d)) = (digits(&name[i..i + 4]), digits(&name[i + 5..i + 7]), digits(&name[i + 8..i + 10])) {
+            if let (Some(y), Some(mo), Some(d)) = (name.get(i..i + 4).and_then(digits), name.get(i + 5..i + 7).and_then(digits), name.get(i + 8..i + 10).and_then(digits)) {
                 if let Some(t) = naive_secs(y, mo, d, 12, 0, 0) {
                     if plausible(t, now_secs) {
                         return Some(t);
@@ -939,6 +940,23 @@ mod tests {
         assert_eq!(date_from_name("DSC00123.jpg", now), None);
         assert_eq!(date_from_name("IMG_20990101_000000.jpg", now), None, "data z przyszłości to nie data zdjęcia");
         assert_eq!(date_from_name("IMG_1234567890.jpg", now), None);
+    }
+
+    #[test]
+    fn date_from_name_survives_polish_letters_and_any_utf8() {
+        // Błąd „Skan przerwany”: okno 10 bajtów kończyło się w środku litery „ę” i wycinanie &str wywoływało panikę.
+        let now = naive_secs(2026, 12, 10, 0, 0, 0).unwrap();
+        for n in ["Zdjęcie z komórki 1.jpg", "Wakacje żółć ęąść.jpg", "ąęćłńóśźż ąęćłńóśźż.jpg", "123ę4567-ęę.jpg", "日本語の写真ファイル名.jpg", "😀😀😀😀😀😀.jpg", "a-ę-b-ę-c-ę-d-ęę.jpg"] {
+            assert_eq!(date_from_name(n, now), None, "{n}");
+        }
+        assert_eq!(date_from_name("Zdjęcie 2024-08-08 ąę.jpg", now), naive_secs(2024, 8, 8, 12, 0, 0));
+        // każde okno przesunięte o jeden bajt względem liter wielobajtowych
+        for pre in ["", "ę", "ęę", "ęęę", "😀"] {
+            for post in ["", "ę", "😀"] {
+                let n = format!("{pre}2024-08-08{post}.jpg");
+                assert_eq!(date_from_name(&n, now), naive_secs(2024, 8, 8, 12, 0, 0), "{n}");
+            }
+        }
     }
 
     #[test]
