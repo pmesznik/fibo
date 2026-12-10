@@ -879,6 +879,150 @@ fn release(env: &dyn Env, src: &Path) -> Result<String, String> {
 }
 
 
+/* ===== Kwarantanna: podgląd i opróżnianie po sprawdzeniu, że kopia docelowa istnieje ===== */
+
+/// Katalog w kwarantannie. `orig` i `copy` pochodzą z dziennika: skąd go przeniesiono i gdzie leży zweryfikowana kopia.
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QEntry {
+    pub path: String,
+    pub name: String,
+    pub bytes: u64,
+    pub files: u64,
+    pub orig: Option<String>,
+    pub copy: Option<String>,
+    /// Czy kopia istnieje teraz na dysku (pełne porównanie SHA-256 robi dopiero opróżnianie).
+    pub copy_exists: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QResult {
+    pub path: String,
+    /// done, refused, failed
+    pub status: String,
+    pub message: String,
+    pub bytes: u64,
+}
+
+fn qkey(p: &str) -> String {
+    p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// Z linii dziennika (JSON, po jednej na linię, od najstarszej): kwarantanna -> (źródło, kopia).
+fn quarantine_origins(journal: &[String]) -> std::collections::HashMap<String, (String, String)> {
+    let mut last_copy: std::collections::HashMap<String, String> = Default::default();
+    let mut out = std::collections::HashMap::new();
+    for l in journal {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+        let op = v["op"].as_str().unwrap_or("");
+        if op == "kopiowanie" || op == "wznowienie_kopiowania" {
+            if let (Some(z), Some(c)) = (v["zrodlo"].as_str(), v["cel"].as_str()) {
+                last_copy.insert(qkey(z), c.to_string());
+            }
+        } else if op == "zrodlo_do_kwarantanny" {
+            if let (Some(z), Some(d)) = (v["zrodlo"].as_str(), v["do"].as_str()) {
+                if let Some(c) = last_copy.get(&qkey(z)) {
+                    out.insert(qkey(d), (z.to_string(), c.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Katalogi kwarantanny na podanych dyskach (korzeniach). Nie czyta zawartości poza zliczeniem rozmiaru.
+pub fn quarantine_list(roots: &[PathBuf], journal: &[String]) -> Vec<QEntry> {
+    let origins = quarantine_origins(journal);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for r in roots {
+        let q = volume_root(r).join(QUARANTINE);
+        if !seen.insert(qkey(&q.display().to_string())) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&q) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let (bytes, files) = dir_size(&p).unwrap_or((0, 0));
+            let o = origins.get(&qkey(&p.display().to_string()));
+            out.push(QEntry {
+                path: p.display().to_string(),
+                name: e.file_name().to_string_lossy().to_string(),
+                bytes,
+                files,
+                orig: o.map(|x| x.0.clone()),
+                copy: o.map(|x| x.1.clone()),
+                copy_exists: o.map_or(false, |x| Path::new(&x.1).is_dir()),
+            });
+        }
+    }
+    out
+}
+
+/// Trwale usuwa wskazane katalogi kwarantanny, ale tylko takie, które: leżą bezpośrednio w `_FIBO_do_usuniecia`, mają w dzienniku zapisaną kopię docelową,
+/// kopia istnieje, a jej suma SHA-256 całego drzewa jest identyczna z kwarantanną. W każdym innym wypadku nic nie jest kasowane.
+pub fn quarantine_empty(paths: &[String], journal: &[String], ctl: &Ctl, log: &dyn Fn(&str)) -> Vec<QResult> {
+    let origins = quarantine_origins(journal);
+    let mut out = Vec::new();
+    for ps in paths {
+        let p = Path::new(ps);
+        let mut r = QResult { path: ps.clone(), ..Default::default() };
+        let in_q = p.parent().and_then(|x| x.file_name()).map_or(false, |n| n.to_string_lossy().eq_ignore_ascii_case(QUARANTINE));
+        if !in_q || !p.is_dir() {
+            r.status = "refused".into();
+            r.message = "to nie jest katalog w kwarantannie FIBO".into();
+            out.push(r);
+            continue;
+        }
+        r.bytes = dir_size(p).map(|x| x.0).unwrap_or(0);
+        let Some((orig, copy)) = origins.get(&qkey(ps)) else {
+            r.status = "refused".into();
+            r.message = "brak w dzienniku informacji, gdzie jest kopia, więc nie kasuję (usuń ręcznie, jeśli jesteś pewien)".into();
+            out.push(r);
+            continue;
+        };
+        if !Path::new(copy).is_dir() {
+            r.status = "refused".into();
+            r.message = format!("kopia docelowa nie istnieje: {copy}");
+            log(&serde_json::json!({"op": "kwarantanna_odmowa", "kwarantanna": ps, "powod": "brak kopii", "kopia": copy, "t": now()}).to_string());
+            out.push(r);
+            continue;
+        }
+        let a = tree_hash(p, ctl, |_| {});
+        let b = tree_hash(Path::new(copy), ctl, |_| {});
+        match (a, b) {
+            (Ok(x), Ok(y)) if x == y => match fs::remove_dir_all(p) {
+                Ok(()) => {
+                    r.status = "done".into();
+                    r.message = "usunięto, kopia zweryfikowana".into();
+                    log(&serde_json::json!({"op": "kwarantanna_usunieta", "kwarantanna": ps, "zrodlo": orig, "kopia": copy, "sha256": x, "t": now()}).to_string());
+                }
+                Err(e) => {
+                    r.status = "failed".into();
+                    r.message = format!("nie udało się usunąć: {e}");
+                    log(&serde_json::json!({"op": "kwarantanna_blad", "kwarantanna": ps, "blad": e.to_string(), "t": now()}).to_string());
+                }
+            },
+            (Ok(_), Ok(_)) => {
+                r.status = "refused".into();
+                r.message = "zawartość kopii różni się od kwarantanny, nic nie usunięto".into();
+                log(&serde_json::json!({"op": "kwarantanna_odmowa", "kwarantanna": ps, "powod": "rozne", "kopia": copy, "t": now()}).to_string());
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                r.status = if e == "przerwano" { "refused" } else { "failed" }.into();
+                r.message = format!("nie udało się porównać z kopią: {e}");
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+
 /* ===== Skan duplikatów katalogów po ścieżkach (bez biblioteki) ===== */
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1327,6 +1471,47 @@ mod tests {
         let q = volume_root(&s).join(QUARANTINE);
         assert!(q.is_dir());
         let _ = fs::remove_dir_all(&q);
+    }
+
+    #[test]
+    fn quarantine_empty_checks_copy_and_deletes() {
+        let r = tmp("qempty");
+        let (s, k, d) = (r.join("kopia"), r.join("orig"), r.join("cel"));
+        mk(&s);
+        mk(&k);
+        let env = T::new(DriveKind::Network);
+        run(&env, &Ctl::default(), &[mv(&s, &k)], &opts(Some(&d), After::Trash, false)).unwrap();
+        let journal: Vec<String> = env.lines.borrow().clone();
+        let list = quarantine_list(&[s.clone()], &journal);
+        let e = list.iter().find(|e| e.orig.as_deref() == Some(&s.display().to_string())).expect("wpis w kwarantannie");
+        assert!(e.copy_exists && e.files > 0);
+        // kopia zmieniona: odmowa
+        let copy = PathBuf::from(e.copy.clone().unwrap());
+        let f = walk_files(&copy).unwrap().remove(0);
+        fs::write(copy.join(&f.rel), b"inne").unwrap();
+        let rr = quarantine_empty(&[e.path.clone()], &journal, &Ctl::default(), &|_| {});
+        assert_eq!(rr[0].status, "refused");
+        assert!(Path::new(&e.path).exists());
+        // brak wpisu w dzienniku: odmowa
+        let rr = quarantine_empty(&[e.path.clone()], &[], &Ctl::default(), &|_| {});
+        assert_eq!(rr[0].status, "refused");
+        // przywrócona kopia: usunięto
+        fs::remove_dir_all(&copy).unwrap();
+        fs::create_dir_all(&copy).unwrap();
+        let q = PathBuf::from(&e.path);
+        for fe in walk_files(&q).unwrap() {
+            let to = copy.join(&fe.rel);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(q.join(&fe.rel), to).unwrap();
+        }
+        let rr = quarantine_empty(&[e.path.clone()], &journal, &Ctl::default(), &|_| {});
+        assert_eq!(rr[0].status, "done", "{}", rr[0].message);
+        assert!(!Path::new(&e.path).exists());
+        // ścieżka spoza kwarantanny: odmowa
+        let rr = quarantine_empty(&[k.display().to_string()], &journal, &Ctl::default(), &|_| {});
+        assert_eq!(rr[0].status, "refused");
+        assert!(k.exists());
+        let _ = fs::remove_dir_all(volume_root(&s).join(QUARANTINE));
     }
 
     #[test]

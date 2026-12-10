@@ -370,3 +370,11 @@ export const diskopsSessionSave = (ui: unknown) => invoke<void>('diskops_session
 export const diskopsSessionInfo = () => invoke<SessionInfo | null>('diskops_session_info')
 export const diskopsSessionResume = () => invoke<Resumed>('diskops_session_resume')
 export const diskopsSessionDiscard = () => invoke<void>('diskops_session_discard')
+
+/* Kwarantanna „_FIBO_do_usuniecia” (dyski bez Kosza) i raport tekstowy. */
+export type QEntry = { path: string; name: string; bytes: number; files: number; orig: string | null; copy: string | null; copyExists: boolean }
+export type QResult = { path: string; status: 'done' | 'refused' | 'failed'; message: string; bytes: number }
+export const diskopsQuarantineList = (roots: string[]) => invoke<QEntry[]>('diskops_quarantine_list', { roots })
+/** Kasuje tylko to, co ma zweryfikowaną (SHA-256) kopię docelową zapisaną w dzienniku. */
+export const diskopsQuarantineEmpty = (paths: string[]) => invoke<QResult[]>('diskops_quarantine_empty', { paths })
+export const diskopsReportSave = (text: string) => invoke<string>('diskops_report_save', { text })
