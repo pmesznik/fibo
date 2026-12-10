@@ -236,3 +236,45 @@ describe('Porządki: działanie na duplikatach w trakcie skanu', () => {
     expect(screen.getByText(/Wstępne grupy: 1/)).toBeTruthy()
   })
 })
+
+describe('Porządki: osobna akcja przy każdym katalogu grupy', () => {
+  const trio = { id: 't1', files: 3, bytes: 3e9, members: ['Z:\\Foto\\Urlop', 'Z:\\Foto\\Urlop - kopia', 'Z:\\Foto\\Urlop (2)'] }
+  const open = async () => {
+    answers.diskops_session_info = { savedAt: 1765000000, stage: 'select', roots: ['Z:\\'], groups: 1, opsTotal: 0, opsDone: 0, bytesDone: 0, missing: [] }
+    answers.diskops_session_resume = { kind: 'select', roots: ['Z:\\'], journal: '', groups: [trio], ui: { picked: ['Z:\\'] }, changed: [] }
+    render(<App />)
+    tab('Porządki')
+    fireEvent.click(await screen.findByRole('button', { name: /Wznów/ }))
+    await screen.findByText(/Zduplikowane katalogi/)
+  }
+
+  it('w jednej grupie jeden katalog idzie na inny dysk, drugi jest usuwany trwale, a plan niesie obie akcje', async () => {
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: /Zaznacz kopie/ }))
+    const rows = [...document.querySelectorAll('.copy.sel')]
+    expect(rows.length).toBe(2)
+    const second = rows[1] as HTMLElement
+    const btn = (row: Element, name: RegExp) => [...row.querySelectorAll('button')].find((b) => name.test(b.textContent ?? '')) as HTMLButtonElement
+    fireEvent.click(btn(second, /^Usuń trwale$/))
+    expect(btn(second, /^Usuń trwale$/).getAttribute('aria-pressed')).toBe('true')
+    expect(btn(rows[0], /^Przenieś$/).getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(screen.getByRole('button', { name: /Dalej: plan i kontrola/ }))
+    await screen.findByText(/Potwierdź trwałe usunięcie \(1 katalog\)/)
+    await waitFor(() => {
+      const call = [...invoked].reverse().find((i) => i.cmd === 'diskops_plan')
+      const a = call!.args as { ops: { source: string; action: string }[]; options: { destDir: string | null } }
+      expect(a.ops.map((o) => o.action).sort()).toEqual(['delete', 'move'])
+      expect(a.options.destDir).toBeTruthy()
+    })
+    // bez słowa USUŃ nie ma startu
+    expect((screen.getByRole('button', { name: /Wykonaj plan/ }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('sam „Ten zostaje” zmienia oryginał i zdejmuje z niego akcję: zawsze zostaje co najmniej jeden katalog', async () => {
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: /Zaznacz kopie/ }))
+    const keep = document.querySelector('.copy.keep') as HTMLElement
+    expect((keep.querySelector('button.cb') as HTMLButtonElement).disabled).toBe(true)
+    expect(document.querySelectorAll('.copy.sel').length).toBe(2)
+  })
+})

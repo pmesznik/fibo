@@ -1364,6 +1364,39 @@ mod tests {
     }
 
     #[test]
+    fn mixed_actions_in_one_run_each_dir_its_own_way() {
+        // Grupa czterech katalogów: jeden zostaje, jeden idzie na inny dysk, jeden do Kosza, jeden jest usuwany trwale.
+        let r = tmp("mixed");
+        let (k, a, b, c, d) = (r.join("orig"), r.join("a"), r.join("b"), r.join("c"), r.join("cel"));
+        for x in [&k, &a, &b, &c] {
+            mk(x);
+        }
+        let env = T::new(DriveKind::Fixed);
+        let op = |s: &Path, act| Op { source: s.display().to_string(), keeper: k.display().to_string(), action: act };
+        let mut o = opts(Some(&d), After::Trash, false);
+        o.confirm = Some("USUŃ".into());
+        let rep = run(&env, &Ctl::default(), &[op(&a, Action::Move), op(&b, Action::Trash), op(&c, Action::Delete)], &o).unwrap();
+        assert!(rep.results.iter().all(|x| x.status == "done"), "{:?}", rep.results);
+        assert!(k.exists(), "kopia, która zostaje, jest nietknięta");
+        assert!(!a.exists() && d.join("a/sub/b.jpg").exists(), "a przeniesiony z weryfikacją");
+        assert!(!b.exists() && !c.exists());
+        assert_eq!(env.trashed.borrow().len(), 2, "Kosz: oryginał po przeniesieniu i katalog b");
+    }
+
+    #[test]
+    fn cannot_remove_every_copy_in_a_group() {
+        let r = tmp("allcopies");
+        let (a, b) = (r.join("a"), r.join("b"));
+        mk(&a);
+        mk(&b);
+        let env = T::new(DriveKind::Fixed);
+        let op = |s: &Path, k: &Path| Op { source: s.display().to_string(), keeper: k.display().to_string(), action: Action::Trash };
+        let e = run(&env, &Ctl::default(), &[op(&a, &b), op(&b, &a)], &opts(None, After::Keep, false)).unwrap_err();
+        assert!(e.contains("zostaje"), "{e}");
+        assert!(a.exists() && b.exists());
+    }
+
+    #[test]
     fn dry_run_changes_nothing() {
         let r = tmp("dry");
         let (s, k, d) = (r.join("kopia"), r.join("orig"), r.join("cel"));

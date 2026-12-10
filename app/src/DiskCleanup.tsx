@@ -22,7 +22,7 @@ type Copy = { path: string; bytes: number; files: number; locked: boolean }
 type Group = { id: string; keeper: string; keeperFiles: number; near: boolean; copies: Copy[] }
 type Result = { Ok?: DiskReport; Err?: string }
 /** Wybory użytkownika zapisywane na dysku, żeby po wyłączeniu programu dało się wrócić do tego samego miejsca. */
-type Saved = { picked?: string[]; sel?: string[]; keepers?: [string, string][]; action?: DiskAction; destRoot?: string | null; destDir?: string; after?: 'trash' | 'keep' }
+type Saved = { picked?: string[]; sel?: string[]; keepers?: [string, string][]; acts?: [string, DiskAction][]; action?: DiskAction; destRoot?: string | null; destDir?: string; after?: 'trash' | 'keep' }
 
 const fmtB = (n: number) => n >= 1e12 ? `${(n / 1e12).toFixed(2).replace('.', ',')} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e11 ? 0 : 1).replace('.', ',')} GB` : `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1).replace('.', ',')} MB`
 const fmt = (n: number) => Math.round(n).toLocaleString('pl-PL')
@@ -86,7 +86,10 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   const [runSel, setRunSel] = useState<Copy[] | null>(null)
   const [sel, setSel] = useState<Set<string>>(new Set())
   const [keepers, setKeepers] = useState<Map<string, string>>(new Map())
+  /** Domyślna akcja dla nowo zaznaczonych katalogów. */
   const [action, setAction] = useState<DiskAction>('move')
+  /** Akcja wybrana osobno dla konkretnego katalogu (brak wpisu = domyślna). Pozwala w jednym skanie robić różne rzeczy na różnych katalogach. */
+  const [acts, setActs] = useState<Map<string, DiskAction>>(new Map())
   const [destRoot, setDestRoot] = useState<string | null>(null)
   const [destDir, setDestDir] = useState('')
   const [after, setAfter] = useState<'trash' | 'keep'>('trash')
@@ -228,13 +231,20 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   const allCopies = useMemo(() => groups.flatMap((g) => copyList(g).map((c) => ({ ...c, g }))), [groups, keepers, locked]) // eslint-disable-line react-hooks/exhaustive-deps
   const selected = allCopies.filter((c) => sel.has(c.path))
   const selBytes = selected.reduce((n, c) => n + c.bytes, 0)
+  const actOf = (p: string): DiskAction => acts.get(p) ?? action
+  const nOf = (a: DiskAction, list: Copy[] = selected) => list.filter((c) => actOf(c.path) === a).length
+  const anyMove = nOf('move') > 0, anyTrash = nOf('trash') > 0, anyDelete = nOf('delete') > 0
+  const actLabel = (a: DiskAction) => a === 'move' ? 'Przeniesienie' : a === 'trash' ? 'Do Kosza' : 'Usunięcie trwałe'
   const reclaim = groups.reduce((n, g) => n + g.copies.reduce((m, c) => m + c.bytes, 0), 0)
   const srcRoot = rootOf((step >= 5 && runSel ? runSel : selected)[0]?.path ?? picked[0] ?? '')
   const srcLabel = picked.join(', ')
   const srcDrive = drive(srcRoot)
   const srcRoots = useMemo(() => [...new Set(selected.map((c) => rootOf(c.path).toLowerCase()))], [selected])
   const isSrcRoot = (root: string) => srcRoots.includes(root.toLowerCase())
-  const noBin = selected.some((c) => { const d = drive(rootOf(c.path)); return !!d && d.kind !== 'fixed' })
+  const noBinFor = (c: Copy) => { const d = drive(rootOf(c.path)); return !!d && d.kind !== 'fixed' }
+  /** Bez Kosza: dysk zewnętrzny lub sieciowy. „Do Kosza” jest tam zablokowane, a po przeniesieniu oryginał trafia do kwarantanny. */
+  const noBin = selected.some(noBinFor)
+  const trashNoBin = selected.some((c) => actOf(c.path) === 'trash' && noBinFor(c))
   const destDrive = drive(destRoot)
   /** Wszystkie katalogi grup, w których coś się zmieniło od zapisu: nie wolno ich zaznaczać, dopóki nie zostaną przeskanowane. */
   const blockedChanged = useMemo(() => {
@@ -265,15 +275,15 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   useEffect(() => {
     if (!found || scanning || step === 6) return
     const t = setTimeout(() => {
-      const ui: Saved = { picked, sel: [...sel], keepers: [...keepers], action, destRoot, destDir, after }
+      const ui: Saved = { picked, sel: [...sel], keepers: [...keepers], acts: [...acts], action, destRoot, destDir, after }
       diskopsSessionSave(ui).catch(() => {})
     }, 500)
     return () => clearTimeout(t)
-  }, [found, scanning, step, picked, sel, keepers, action, destRoot, destDir, after])
+  }, [found, scanning, step, picked, sel, keepers, acts, action, destRoot, destDir, after])
 
   /* ---------- akcje ---------- */
   const startScan = async (roots: string[]) => {
-    setFound(null); setScanEv(null); setSel(new Set()); setKeepers(new Map()); setChanged(new Map()); setScanPaused(false); setPrelim([]); setPartial(false); setScanning(true); setStep(2)
+    setFound(null); setScanEv(null); setSel(new Set()); setKeepers(new Map()); setActs(new Map()); setChanged(new Map()); setScanPaused(false); setPrelim([]); setPartial(false); setScanning(true); setStep(2)
     try { await diskopsScan(roots) } catch (e) { setScanning(false); say(`${e}`, 'err'); setStep(1) }
   }
   /** Po wznowieniu: skan tylko katalogów z grup, w których coś się zmieniło. Reszta wyniku zostaje, niezmienione pliki nie są czytane drugi raz. */
@@ -293,6 +303,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     if (ui?.destDir) setDestDir(ui.destDir)
     if (ui?.after) setAfter(ui.after)
     setKeepers(new Map(ui?.keepers ?? []))
+    setActs(new Map(ui?.acts ?? []))
     setSel(new Set((ui?.sel ?? []).filter((p) => !bl.has(p))))
     setChanged(chm)
   }
@@ -325,7 +336,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     setFound((x) => (x ?? []).map((grp) => ({ ...grp, members: grp.members.filter((m) => !g.has(m)) })).filter((grp) => grp.members.length > 1))
     setSel((x) => new Set([...x].filter((p) => !g.has(p))))
     setKeepers((k) => new Map([...k].filter(([, p]) => !g.has(p))))
-    setRunSel(null); setReport(null); setStep(3)
+    setRunSel(null); setReport(null); setActs((m) => new Map([...m].filter(([p]) => !g.has(p)))); setStep(3)
   }
   const scanCtl = async (c: 'pause' | 'resume') => { await diskopsScanControl(c); setScanPaused(c === 'pause') }
   const togglePick = (root: string) => setPicked((p) => p.includes(root) ? p.filter((x) => x !== root) : [...p, root])
@@ -338,24 +349,31 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
       if (!c || c.locked) return say('Ten folder jest chroniony w FIBO i nie można go zaznaczyć.')
       if (scanBlocked.has(path)) return say('Skan jeszcze porównuje ten katalog z innymi. Za chwilę ta grupa się odblokuje.')
       if (blocked.has(path)) return say('Ten katalog (albo jego kopia) zmienił się od zapisu wyniku. Najpierw przeskanuj zmienione.')
-      if (g.near && action === 'delete') return say('Katalogi, które nie są w pełni identyczne, można tylko przenieść, nigdy usunąć.')
+      if (g.near && actOf(path) === 'delete') return say('Katalogi, które nie są w pełni identyczne, można tylko przenieść, nigdy usunąć.')
       n.add(path)
     }
     setSel(n)
   }
   const selectGroup = (g: Group) => { const n = new Set(sel); for (const c of copyList(g)) if (c.path !== keeperOf(g) && !c.locked && !blocked.has(c.path)) n.add(c.path); setSel(n) }
   const suggest = () => { const n = new Set<string>(); for (const g of groups.filter((x) => !x.near)) for (const c of copyList(g)) if (c.path !== keeperOf(g) && !c.locked && !blocked.has(c.path)) n.add(c.path); setSel(n) }
+  /** Zmiana akcji jednego katalogu. Usunięcie trwałe jest zablokowane tam, gdzie katalogi nie są w pełni identyczne albo kopii nie da się porównać. */
+  const setAct = (g: Group, path: string, a: DiskAction) => {
+    if (a === 'delete' && g.near) return say('Katalogi, które nie są w pełni identyczne, można tylko przenieść, nigdy usunąć.')
+    setActs((m) => new Map(m).set(path, a))
+  }
+  /** Ta sama akcja dla wszystkich zaznaczonych i dla kolejnych zaznaczeń. */
+  const setAll = (a: DiskAction) => { setAction(a); setActs(new Map()) }
   const chooseKeeper = (g: Group, path: string) => { setKeepers(new Map(keepers).set(g.id, path)); const n = new Set(sel); n.delete(path); setSel(n) }
 
-  const ops = (): DiskOp[] => selected.map((c) => ({ source: c.path, keeper: keeperOf(c.g), action }))
-  const options = (dryRun: boolean): DiskOptions => ({ destDir: action === 'move' ? destDir : null, afterMove: after, dryRun, confirm: word || null })
+  const ops = (): DiskOp[] => selected.map((c) => ({ source: c.path, keeper: keeperOf(c.g), action: actOf(c.path) }))
+  const options = (dryRun: boolean): DiskOptions => ({ destDir: anyMove ? destDir : null, afterMove: after, dryRun, confirm: word || null })
 
   const chooseDestFolder = async () => {
     const d = await pickFolder('Wybierz lub utwórz folder docelowy')
     if (d) { setDestDir(d); setDestRoot(rootOf(d)) }
   }
   const goPlan = () => {
-    if (!destRoot) {
+    if (anyMove && !destRoot) {
       const byFree = [...driveList].sort((x, y) => y.free - x.free)
       const d = byFree.find((x) => !isSrcRoot(x.root)) ?? byFree[0]
       if (d) { setDestRoot(d.root); setDestDir(`${d.root}FIBO_Duplikaty`) }
@@ -369,7 +387,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     diskopsPlan(ops(), options(true)).then((p) => { if (!off) setPlan(p) }).catch((e) => { if (!off) { setPlan(null); setPlanErr(String(e)) } })
     return () => { off = true }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, action, destDir, word, after, sel])
+  }, [step, action, acts, destDir, word, after, sel])
 
   const runDry = async () => {
     dryRef.current = true; setDry({ busy: true, report: null })
@@ -384,7 +402,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
 
   /* ---------- widoki ---------- */
   const hasErr = !!plan?.checks.some((c) => c.level === 'err') || plan?.space?.level === 'err'
-  const needWord = action === 'delete' && word.trim().toUpperCase() !== 'USUŃ'
+  const needWord = anyDelete && word.trim().toUpperCase() !== 'USUŃ'
   const stepper = (
     <div className="stepper">{STEPS.map((t, i) => <span key={t} className={i + 1 === step ? 'on' : i + 1 < step ? 'done' : ''}><b>{i + 1 < step ? '✓' : i + 1}</b>{t}</span>)}</div>
   )
@@ -534,7 +552,13 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
                 <button className="cb" aria-label={`Zaznacz ${leafOf(c.path)}`} disabled={keep || c.locked || blocked.has(c.path)} onClick={() => toggle(g, c.path)}><Check size={18} /></button>
                 <div className="info"><div className="path" title={c.path}><span className="pd"><bdi>{dirOf(c.path)}\</bdi></span><span className="pl">{leafOf(c.path)}</span></div>
                   <div className="facts"><span>{fmtB(c.bytes)}</span><span>{fmt(c.files)} plików</span>{c.locked && <span><Lock size={12} /> chroniony</span>}{changed.has(c.path) && <span style={{ color: 'var(--warn)' }}>{changed.get(c.path) === 'missing' ? 'brak katalogu' : 'zmieniony od zapisu'}</span>}{scanBlocked.has(c.path) && <span style={{ color: 'var(--warn)' }}>czeka na skan</span>}{blocked.has(c.path) && !scanBlocked.has(c.path) && !changed.has(c.path) && <span style={{ color: 'var(--warn)' }}>kopia zmieniona: przeskanuj</span>}</div></div>
-                <div className="rt">{keep ? <span className="chip ok sm">Oryginał (zostaje)</span> : !c.locked && <button className="text" style={{ minHeight: 32, fontSize: 13 }} onClick={() => chooseKeeper(g, c.path)}>Ten zostaje</button>}</div>
+                <div className="rt">{keep ? <span className="chip ok sm">Oryginał (zostaje)</span> : <>
+                  {sel.has(c.path) && <div className="seg" role="group" aria-label={`Akcja dla ${leafOf(c.path)}`}>
+                    <button className={actOf(c.path) === 'move' ? 'on mv' : ''} aria-pressed={actOf(c.path) === 'move'} onClick={() => setAct(g, c.path, 'move')}>Przenieś</button>
+                    <button className={actOf(c.path) === 'trash' ? 'on tr' : ''} aria-pressed={actOf(c.path) === 'trash'} disabled={noBinFor(c)} title={noBinFor(c) ? 'Ten dysk nie ma Kosza Windows' : undefined} onClick={() => setAct(g, c.path, 'trash')}>Kosz</button>
+                    <button className={actOf(c.path) === 'delete' ? 'on dl' : ''} aria-pressed={actOf(c.path) === 'delete'} disabled={g.near} onClick={() => setAct(g, c.path, 'delete')}>Usuń trwale</button>
+                  </div>}
+                  {!c.locked && <button className="text" style={{ minHeight: 32, fontSize: 13 }} onClick={() => chooseKeeper(g, c.path)}>Ten zostaje</button>}</>}</div>
               </div>
             )
           })}
@@ -542,13 +566,14 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
       ))}
       <div className="dock glass"><div className="row">
         <div className="sticky-sum"><b>{selected.length}</b><span>katalogi<br /><span className="muted">{fmtB(selBytes)}</span></span></div>
-        <div className="seg">
-          <button className={action === 'move' ? 'on mv' : ''} onClick={() => setAction('move')}>Przenieś na inny dysk <small>zalecane</small></button>
-          <button className={action === 'trash' ? 'on tr' : ''} onClick={() => setAction('trash')}><Trash2 size={15} /> Do Kosza</button>
-          <button className={action === 'delete' ? 'on dl' : ''} onClick={() => setAction('delete')} disabled={selected.some((c) => c.g.near)}><X size={15} /> Usuń trwale</button>
+        <div className="seg" role="group" aria-label="Akcja dla wszystkich zaznaczonych">
+          <button className={action === 'move' && !acts.size ? 'on mv' : ''} onClick={() => setAll('move')}>Wszystkie: przenieś <small>zalecane</small></button>
+          <button className={action === 'trash' && !acts.size ? 'on tr' : ''} onClick={() => setAll('trash')}><Trash2 size={15} /> Wszystkie: do Kosza</button>
+          <button className={action === 'delete' && !acts.size ? 'on dl' : ''} onClick={() => setAll('delete')} disabled={selected.some((c) => c.g.near)}><X size={15} /> Wszystkie: usuń trwale</button>
         </div>
-        {action === 'trash' && noBin && <span style={{ color: 'var(--err)', fontSize: 13 }}>Któryś z zaznaczonych dysków nie ma Kosza Windows, więc skasowałoby to pliki od razu. Wybierz „Przenieś”.</span>}
-        <button className="hook" disabled={selected.length === 0 || (action === 'trash' && noBin) || (action === 'move' && driveList.length === 0)} onClick={goPlan}>Dalej: plan i kontrola</button>
+        {selected.length > 0 && <span className="muted" style={{ fontSize: 13 }}>Przenieś {nOf('move')} · Kosz {nOf('trash')} · Usuń trwale {nOf('delete')}. Akcję każdego katalogu zmienisz przy nim.</span>}
+        {trashNoBin && <span style={{ color: 'var(--err)', fontSize: 13 }}>Któryś katalog „do Kosza” leży na dysku bez Kosza Windows, więc skasowałoby to pliki od razu. Wybierz dla niego „Przenieś”.</span>}
+        <button className="hook" disabled={selected.length === 0 || trashNoBin || (anyMove && driveList.length === 0)} onClick={goPlan}>Dalej: plan i kontrola</button>
       </div></div>
     </>
   )
@@ -558,8 +583,8 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     body = (
       <>
         <div className="head"><div><h1 className="h1">Plan i kontrola przed startem</h1><p className="sub">Nic jeszcze się nie dzieje. Sprawdź plan i uruchom najpierw tryb próbny.</p></div><button onClick={() => setStep(3)}>Wróć do wyboru</button></div>
-        {action === 'move' && (
-          <div className="sec"><h3>Miejsce docelowe</h3>
+        {anyMove && (
+          <div className="sec"><h3>Miejsce docelowe (dla katalogów do przeniesienia: {nOf('move')})</h3>
             <div className="opts">
               <div><label className="muted" style={{ fontSize: 12, fontWeight: 650 }}>Dysk docelowy</label>
                 <select aria-label="Dysk docelowy" value={destRoot ?? ''} onChange={(e) => { setDestRoot(e.target.value); setDestDir(`${e.target.value}FIBO_Duplikaty`) }} style={{ width: '100%', minHeight: 44, borderRadius: 14 }}>
@@ -577,16 +602,16 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
         )}
         <div className="cols">
           <div className="sec"><h3>Co zostanie zrobione ({selected.length} katalogów)</h3>
-            <table><thead><tr><th>Katalog</th><th>{action === 'move' ? 'Cel' : 'Działanie'}</th><th className="n">Rozmiar</th></tr></thead><tbody>
-              {selected.map((c) => <tr key={c.path}><td className="mono" title={c.path}>{c.path}</td><td>{action === 'move' ? <span className="mono" title={`${destDir}\\${leafOf(c.path)}`}>{destDir}\{leafOf(c.path)}</span> : action === 'trash' ? 'Do Kosza' : <span style={{ color: 'var(--err)' }}>Usunięcie trwałe</span>}</td><td className="n"><b>{fmtB(c.bytes)}</b></td></tr>)}
+            <table><thead><tr><th>Katalog</th><th>Działanie</th><th className="n">Rozmiar</th></tr></thead><tbody>
+              {selected.map((c) => <tr key={c.path}><td className="mono" title={c.path}>{c.path}</td><td>{actOf(c.path) === 'move' ? <span className="mono" title={`${destDir}\\${leafOf(c.path)}`}>→ {destDir}\{leafOf(c.path)}</span> : actOf(c.path) === 'trash' ? 'Do Kosza' : <span style={{ color: 'var(--err)' }}>Usunięcie trwałe</span>}</td><td className="n"><b>{fmtB(c.bytes)}</b></td></tr>)}
             </tbody></table>
-            {action === 'move' && <div className="opt" style={{ marginTop: 12 }}><div style={{ flex: 1 }}><b>Po weryfikacji, oryginały:</b><p>{noBin ? 'Dysk nie ma Kosza, więc oryginały trafią do folderu „_FIBO_do_usuniecia” na tym samym dysku. Miejsce zwolni się po ręcznym usunięciu go.' : 'Idą do Kosza Windows, skąd można je przywrócić.'}</p></div>
+            {anyMove && <div className="opt" style={{ marginTop: 12 }}><div style={{ flex: 1 }}><b>Po weryfikacji, oryginały:</b><p>{noBin ? 'Dysk nie ma Kosza, więc oryginały trafią do folderu „_FIBO_do_usuniecia” na tym samym dysku. Miejsce zwolni się po ręcznym usunięciu go.' : 'Idą do Kosza Windows, skąd można je przywrócić.'}</p></div>
               <div className="seg"><button className={after === 'trash' ? 'on tr' : ''} onClick={() => setAfter('trash')}>{noBin ? 'Do kwarantanny' : 'Do Kosza'}</button><button className={after === 'keep' ? 'on' : ''} onClick={() => setAfter('keep')}>Zostaw</button></div></div>}
           </div>
           <div className="sec"><h3>Kontrole bezpieczeństwa</h3><div className="check">
             {planErr && <div className="ck err"><span className="ci">✗</span><div><b>Nie udało się sprawdzić planu</b><p>{planErr}</p></div></div>}
             {plan?.checks.map((c, i) => <div key={i} className={`ck ${c.level}`}><span className="ci">{c.level === 'ok' ? '✓' : c.level === 'warn' ? '!' : '✗'}</span><div><b>{c.title}</b><p>{c.text}</p></div></div>)}
-            {action === 'move' && <div className="ck ok"><span className="ci">✓</span><div><b>Jak działa przeniesienie</b><p>Najpierw kopia, potem sprawdzenie sum SHA-256 każdego pliku, dopiero wtedy źródło. Do końca weryfikacji oryginał nie jest ruszany.</p></div></div>}
+            {anyMove && <div className="ck ok"><span className="ci">✓</span><div><b>Jak działa przeniesienie</b><p>Najpierw kopia, potem sprawdzenie sum SHA-256 każdego pliku, dopiero wtedy źródło. Do końca weryfikacji oryginał nie jest ruszany.</p></div></div>}
             {(srcDrive?.kind === 'network' || destDrive?.kind === 'network') && <div className="ck warn"><span className="ci">!</span><div><b>Dysk sieciowy</b><p>Odczyt jest wolniejszy. Po zerwaniu połączenia operacja czeka i wznawia się od ostatniego zweryfikowanego pliku. Tylko sieć lokalna, bez internetu.</p></div></div>}
             <div className="ck ok"><span className="ci">✓</span><div><b>Brak internetu</b><p>Ta operacja nie łączy się z internetem. Każdy krok trafia do dziennika na tym komputerze.</p></div></div>
           </div></div>
@@ -594,9 +619,9 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
         <div className="sec"><h3>Tryb próbny (symulacja)</h3><p className="muted" style={{ margin: '0 0 10px' }}>Przechodzi przez cały plan bez kopiowania i bez usuwania. Wynik trafia do dziennika.</p>
           <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}><button className="tonal" disabled={dry.busy || hasErr} onClick={runDry}>{dry.busy ? 'Symuluję…' : 'Uruchom tryb próbny'}</button>
             {dry.report && <span className="chip ok"><Check size={14} /> Próba zakończona: {dry.report.results.length} katalogów, {fmt(dry.report.results.reduce((n, r) => n + r.files, 0))} plików, {fmtB(dry.report.bytesDone)}, 0 błędów</span>}</div></div>
-        {action === 'delete' && <div className="sec" style={{ borderColor: 'var(--err)' }}><h3 style={{ color: 'var(--err)' }}>Potwierdź trwałe usunięcie</h3><p className="muted" style={{ margin: '0 0 8px' }}>Przed usunięciem FIBO porówna zawartość z kopią, która zostaje. Wpisz słowo <b>USUŃ</b>. Tego nie da się cofnąć.</p><input className="dir" aria-label="Słowo potwierdzające usunięcie" style={{ maxWidth: 240 }} type="text" value={word} onChange={(e) => setWord(e.target.value)} placeholder="USUŃ" /></div>}
+        {anyDelete && <div className="sec" style={{ borderColor: 'var(--err)' }}><h3 style={{ color: 'var(--err)' }}>Potwierdź trwałe usunięcie ({nOf('delete')} {nOf('delete') === 1 ? 'katalog' : 'katalogów'})</h3><p className="muted" style={{ margin: '0 0 8px' }}>Trwale zniknie: <span className="mono">{selected.filter((c) => actOf(c.path) === 'delete').slice(0, 5).map((c) => leafOf(c.path)).join(', ')}{nOf('delete') > 5 ? ` i ${nOf('delete') - 5} kolejnych` : ''}</span>. Przed usunięciem FIBO porówna zawartość każdego z nich z kopią, która zostaje (w każdej grupie zostaje co najmniej jedna). Wpisz słowo <b>USUŃ</b>. Tego nie da się cofnąć.</p><input className="dir" aria-label="Słowo potwierdzające usunięcie" style={{ maxWidth: 240 }} type="text" value={word} onChange={(e) => setWord(e.target.value)} placeholder="USUŃ" /></div>}
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
-          <button className="hook" disabled={hasErr || needWord || !plan} onClick={start}>{action === 'move' ? 'Rozpocznij przenoszenie z weryfikacją' : action === 'trash' ? 'Przenieś do Kosza' : 'Usuń trwale'}</button>
+          <button className="hook" disabled={hasErr || needWord || !plan} onClick={start}>{anyDelete ? `Wykonaj plan (w tym trwałe usunięcie: ${nOf('delete')})` : anyMove && !anyTrash ? 'Rozpocznij przenoszenie z weryfikacją' : !anyMove ? 'Przenieś do Kosza' : 'Wykonaj plan'}</button>
         </div>
       </>
     )
@@ -618,7 +643,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     const dfree = Math.max(0, (destDrive?.free ?? 0) - copied)
     return (
       <div className="dc">{stepper}
-        <div className="head"><div><h1 className="h1">Centrum operacji</h1><p className="sub">{action === 'move' ? `Przenoszę katalogi na ${destRoot} z weryfikacją sum kontrolnych. Oryginał jest ruszany dopiero po potwierdzeniu kopii.` : action === 'trash' ? 'Przenoszę katalogi do Kosza Windows.' : 'Usuwam trwale po ponownym porównaniu z zachowaną kopią.'}</p></div>
+        <div className="head"><div><h1 className="h1">Centrum operacji</h1><p className="sub">{`Wykonuję plan: przenieś ${nOf('move', queue)}, Kosz ${nOf('trash', queue)}, usuń trwale ${nOf('delete', queue)}. Oryginał jest ruszany dopiero po potwierdzeniu kopii lub porównaniu z zachowanym katalogiem.`}</p></div>
           <span className="chip ok">Internet: 0 B wysłano · 0 połączeń zewnętrznych</span></div>
         <div className="ops">
           <div className="hero">
@@ -653,7 +678,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
               </svg></div>
             <div className="sec"><h3>Wolne miejsce na dyskach</h3><div className="grid" style={{ gap: 10 }}>
               {srcDrive && srcDrive.total > 0 && <div className="kpi"><small>Źródło · {srcDrive.root}</small><div className="bar tall" style={{ margin: '8px 0 6px', background: '#2a2766' }}><span style={{ width: `${(srcDrive.total - sfree) / srcDrive.total * 100}%`, background: 'var(--accent)' }} /></div><b>{fmtB(sfree)}</b> <em>wolne{ev?.freed ? ` (+${fmtB(ev.freed)})` : ''}</em><Area data={freeHist.src} color="#4cc38a" label="Wolne miejsce na dysku źródłowym w czasie" /></div>}
-              {action === 'move' && destDrive && destDrive.total > 0 && <div className="kpi"><small>Cel · {destDrive.root}</small><div className="bar tall" style={{ margin: '8px 0 6px', background: '#2a2766' }}><span style={{ width: `${(destDrive.total - dfree) / destDrive.total * 100}%`, background: 'var(--accent)' }} /></div><b>{fmtB(dfree)}</b> <em>wolne (−{fmtB(copied)})</em><Area data={freeHist.dst} color="#ffb627" label="Wolne miejsce na dysku docelowym w czasie" /></div>}
+              {anyMove && destDrive && destDrive.total > 0 && <div className="kpi"><small>Cel · {destDrive.root}</small><div className="bar tall" style={{ margin: '8px 0 6px', background: '#2a2766' }}><span style={{ width: `${(destDrive.total - dfree) / destDrive.total * 100}%`, background: 'var(--accent)' }} /></div><b>{fmtB(dfree)}</b> <em>wolne (−{fmtB(copied)})</em><Area data={freeHist.dst} color="#ffb627" label="Wolne miejsce na dysku docelowym w czasie" /></div>}
             </div></div>
           </div>
           <div className="cols">
@@ -664,7 +689,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
                 const act = i === cur && !dn
                 return <div key={c.path} className={`qi ${act ? 'act' : ''} ${dn ? 'done' : ''}`}><span className="st">{dn ? '✓' : i + 1}</span>
                   <div><div className="nm" title={c.path}>{leafOf(c.path)}</div>
-                    {action === 'move' ? <div className="ph"><span className={act && ev?.phase === 'copy' ? 'on' : dn || (act && ev?.phase !== 'copy') ? 'ok' : ''}>1 Kopiuję</span>›<span className={act && ev?.phase === 'verify' ? 'on' : dn || (act && ev?.phase === 'release') ? 'ok' : ''}>2 Weryfikuję SHA-256</span>›<span className={dn ? 'ok' : act && ev?.phase === 'release' ? 'on' : ''}>3 Zwalniam źródło</span></div> : <div className="ph"><span className={dn ? 'ok' : act ? 'on' : ''}>Porównanie z kopią → {action === 'trash' ? 'Kosz' : 'usunięcie'}</span></div>}
+                    {actOf(c.path) === 'move' ? <div className="ph"><span className={act && ev?.phase === 'copy' ? 'on' : dn || (act && ev?.phase !== 'copy') ? 'ok' : ''}>1 Kopiuję</span>›<span className={act && ev?.phase === 'verify' ? 'on' : dn || (act && ev?.phase === 'release') ? 'ok' : ''}>2 Weryfikuję SHA-256</span>›<span className={dn ? 'ok' : act && ev?.phase === 'release' ? 'on' : ''}>3 Zwalniam źródło</span></div> : <div className="ph"><span className={dn ? 'ok' : act ? 'on' : ''}>Porównanie z kopią → {actOf(c.path) === 'trash' ? 'Kosz' : 'usunięcie'}</span></div>}
                   </div><div className="sz"><b style={{ color: 'var(--text)' }}>{dn ? 100 : act ? Math.round(pct) : 0}%</b><br />{fmtB(c.bytes)}</div></div>
               })}
             </div></div>
@@ -676,12 +701,13 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
       </div>
     )
   }
+  const doneOf = (a: DiskAction) => report?.results.filter((r) => r.status === 'done' && (runSel ?? []).some((c) => c.path === r.source && actOf(c.path) === a)).length ?? 0
   if (step === 6 && report) body = (
     <>
       <div className="head"><div><h1 className="h1">{report.resumable ? 'Wstrzymano, bo dysk przestał odpowiadać: postęp zapisany' : report.aborted ? 'Przerwano: nic nie zginęło' : report.results.some((r) => r.status === 'failed') ? 'Zakończono z uwagami: nic nie zginęło' : 'Gotowe: nic nie zginęło'}</h1></div></div>
       {report.resumable && <div className="verdict warn" role="status"><span style={{ fontSize: 24 }}>!</span><div><b>Podłącz dysk i wróć do zakładki Porządki: pojawi się „Wznów”.</b><div className="muted">Skopiowane i zweryfikowane pliki są zapisane, oryginały nietknięte. Wznowienie ponownie sprawdzi sumy już skopiowanych plików.</div></div></div>}
       <div className="donebox"><span style={{ color: 'var(--ok)', fontSize: 38 }}>✓</span><div style={{ flex: 1 }}>
-        <b style={{ fontSize: 18 }}>{report.dryRun ? 'Symulacja zakończona.' : action === 'move' ? `Przeniesiono ${fmtB(report.bytesDone)} z weryfikacją każdego pliku.` : action === 'trash' ? `${fmtB(report.bytesDone)} w Koszu Windows.` : `Usunięto trwale ${fmtB(report.bytesDone)}.`}</b>
+        <b style={{ fontSize: 18 }}>{report.dryRun ? 'Symulacja zakończona.' : `Wykonano ${fmtB(report.bytesDone)}: przeniesiono ${doneOf('move')}, do Kosza ${doneOf('trash')}, usunięto trwale ${doneOf('delete')}.`}</b>
         <div className="muted">Zwolniono {fmtB(report.freed)} na dyskach źródłowych · 0 B wysłano do internetu</div></div></div>
       <div className="sec"><h3>Podsumowanie w wykresach</h3>
         <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -697,7 +723,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
           </div>
         </div></div>
       <div className="sec"><h3>Wyniki katalogów</h3>{report.results.some((r) => r.status === 'changed') && <p className="muted" style={{ margin: '0 0 8px' }}>Katalogi oznaczone jako zmienione były modyfikowane po zapisie postępu. Ich oryginały zostały nietknięte; wybierz „Szukaj ponownie”, żeby sprawdzić je na nowo.</p>}<table><thead><tr><th>Katalog</th><th>Wynik</th><th className="n">Rozmiar</th></tr></thead><tbody>
-        {report.results.map((r) => <tr key={r.source}><td className="mono">{r.source}{r.dest ? <><br /><span className="muted">→ {r.dest}</span></> : null}</td><td><span className={`chip sm ${r.status === 'done' ? 'ok' : r.status === 'failed' ? 'err' : 'warn'}`}>{r.status === 'done' ? 'gotowe' : r.status === 'failed' ? 'nie wykonano' : r.status === 'changed' ? 'zmieniony, pominięto' : 'pominięto'}</span> <span className="muted">{r.message}</span></td><td className="n">{fmtB(r.bytes)}</td></tr>)}
+        {report.results.map((r) => <tr key={r.source}><td className="mono">{r.source} <span className="chip sm">{actLabel(actOf(r.source))}</span>{r.dest ? <><br /><span className="muted">→ {r.dest}</span></> : null}</td><td><span className={`chip sm ${r.status === 'done' ? 'ok' : r.status === 'failed' ? 'err' : 'warn'}`}>{r.status === 'done' ? 'gotowe' : r.status === 'failed' ? 'nie wykonano' : r.status === 'changed' ? 'zmieniony, pominięto' : 'pominięto'}</span> <span className="muted">{r.message}</span></td><td className="n">{fmtB(r.bytes)}</td></tr>)}
       </tbody></table>
         <p className="muted" style={{ fontSize: 13 }}>Dziennik: <span className="mono">{journal}</span>. Oryginały przeniesione do Kosza lub kwarantanny można stamtąd przywrócić.</p></div>
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>{(found?.length ?? 0) > 0 && !report.resumable && <button className="hook" onClick={backToList}>Wróć do listy duplikatów{scanning ? ' (skan trwa dalej)' : ''}</button>}<button className={(found?.length ?? 0) > 0 && !report.resumable ? '' : 'hook'} disabled={scanning} title={scanning ? 'Skan jeszcze trwa' : undefined} onClick={() => { setSel(new Set()); startScan(picked) }}>Szukaj ponownie</button><button onClick={() => { setSel(new Set()); setStep(1) }}>Wybór dysku</button></div>
