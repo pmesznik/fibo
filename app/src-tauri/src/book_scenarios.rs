@@ -574,21 +574,17 @@ fn closing_in_the_middle_of_a_write_leaves_a_consistent_book() {
     f.add("A", &a);
     scan(&b, &f, &[&a]);
     let dir = t.0.join("ksiega");
-    // Zapis w toku: transakcja otwarta, nic jeszcze nie zatwierdzone. „Zamknięcie programu” = kopia plików z tej chwili.
+    // Zapis w toku: transakcja otwarta, nic jeszcze nie zatwierdzone (to samo zostaje po awarii programu w środku zapisu).
     let c = rusqlite::Connection::open(dir.join("book.db")).unwrap();
     c.execute_batch("BEGIN").unwrap();
     c.execute("DELETE FROM files", []).unwrap();
     c.execute("UPDATE disks SET name='zepsute'", []).unwrap();
-    let snap = t.0.join("po_awarii");
-    fs::create_dir_all(&snap).unwrap();
-    for e in fs::read_dir(&dir).unwrap().flatten() {
-        let n = e.file_name().to_string_lossy().to_string();
-        if n.starts_with("book.db") && !n.ends_with(".bak") {
-            fs::copy(e.path(), snap.join(&n)).unwrap();
-        }
-    }
-    c.execute_batch("ROLLBACK").unwrap();
-    let (b2, note) = Book::open_safe(&snap.join("book.db")).unwrap();
+    // Czytelnik widzi w tym czasie tylko zatwierdzony stan.
+    assert_eq!(b.summary().unwrap().files, 30);
+    // „Awaria”: połączenie znika bez zatwierdzenia (na Windows nie da się kopiować otwartych plików bazy, więc nie kopiujemy).
+    drop(c);
+    drop(b);
+    let (b2, note) = Book::open_safe(&dir.join("book.db")).unwrap();
     assert!(note.is_none());
     assert_eq!(b2.summary().unwrap().files, 30, "niezatwierdzony zapis znika w całości, zatwierdzone dane zostają");
     assert_ne!(b2.disks().unwrap()[0].name, "zepsute");
