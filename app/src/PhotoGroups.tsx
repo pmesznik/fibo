@@ -5,7 +5,7 @@ import {
   geoControl, geoMerge, geoRegroup, geoResult, geoScan, geoSetExcluded, geoSplit, geoState, pickFolder,
   type GeoGroup, type GeoParams, type GeoProgress, type GeoResult,
 } from './api'
-import { geoReportText, subtree } from './geoReport'
+import { geoReportText, scanEndMessage, scanFailureReport, subtree } from './geoReport'
 
 /**
  * Katalogowanie zdjęć po miejscu i dacie (etapy 1 i 2: tylko odczyt, żadne pliki nie są przenoszone ani zmieniane).
@@ -65,7 +65,7 @@ export function PhotoGroups({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'e
       listen<GeoProgress>('geo-progress', (e) => setProg(e.payload)),
       listen<string | null>('geo-done', async (e) => {
         setScanning(false); setPaused(false)
-        if (e.payload) { setErr(e.payload === 'przerwano' ? 'Skan przerwany.' : e.payload); return }
+        if (e.payload) { setErr(scanEndMessage(e.payload)); return }
         const r = await geoResult()
         if (r) { apply(r); setStep(2); setErr('') }
       }),
@@ -75,7 +75,7 @@ export function PhotoGroups({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'e
   }, [])
 
   const addRoot = async () => { const d = await pickFolder('Wybierz dysk lub folder ze zdjęciami'); if (d) setRoots((r) => (r.includes(d) ? r : [...r, d])) }
-  const start = async () => { setErr(''); try { setScanning(true); setPaused(false); setProg({ phase: 'list', done: 0, total: 0, current: '' }); await geoScan(roots, params) } catch (e) { setScanning(false); setErr(String(e)) } }
+  const start = async () => { setErr(''); try { setScanning(true); setPaused(false); setProg({ phase: 'list', done: 0, total: 0, current: '' }); await geoScan(roots, params) } catch (e) { setScanning(false); setErr(scanEndMessage(String(e))) } }
   const run = async (f: () => Promise<GeoResult>) => { try { apply(await f()) } catch (e) { say(String(e), 'err') } }
   const excl = (paths: string[], excluded: boolean) => run(() => geoSetExcluded(paths, excluded))
   const regroup = (p: GeoParams) => { setParams(p); run(() => geoRegroup(p)) }
@@ -116,6 +116,7 @@ export function PhotoGroups({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'e
       </div>
       {scanning && bar}
       {err && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{err}</div></div>}
+      {err && !scanning && <details className="sec"><summary><b>Raport o błędzie</b> <span className="muted">(do wklejenia w czacie)</span></summary><textarea className="mono" readOnly aria-label="Raport o błędzie" value={scanFailureReport(roots, err)} style={{ width: '100%', minHeight: 90, fontSize: 12.5 }} onFocus={(e) => e.currentTarget.select()} /></details>}
     </>
   )
   else if (step === 2 && res) body = (
@@ -226,8 +227,8 @@ export function PhotoGroups({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'e
         </ul>
       </div>
       <details className="sec"><summary><b>Raport tekstowy</b> <span className="muted">(do wklejenia w czacie)</span></summary>
-        <textarea className="mono" readOnly aria-label="Treść raportu" value={geoReportText(res, dest)} style={{ width: '100%', minHeight: 180, fontSize: 12.5 }} onFocus={(e) => e.currentTarget.select()} />
-        <button style={{ marginTop: 6 }} onClick={async () => { try { await navigator.clipboard.writeText(geoReportText(res, dest)); say('Raport skopiowany do schowka.', 'ok') } catch { say('Nie udało się skopiować: zaznacz tekst i skopiuj ręcznie.', 'err') } }}>Kopiuj do schowka</button>
+        <textarea className="mono" readOnly aria-label="Treść raportu" value={geoReportText(res, dest, err)} style={{ width: '100%', minHeight: 180, fontSize: 12.5 }} onFocus={(e) => e.currentTarget.select()} />
+        <button style={{ marginTop: 6 }} onClick={async () => { try { await navigator.clipboard.writeText(geoReportText(res, dest, err)); say('Raport skopiowany do schowka.', 'ok') } catch { say('Nie udało się skopiować: zaznacz tekst i skopiuj ręcznie.', 'err') } }}>Kopiuj do schowka</button>
       </details>
     </>
   )
