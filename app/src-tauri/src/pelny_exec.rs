@@ -286,6 +286,9 @@ pub struct Exec<'a> {
     pub batch_size: usize,
     /// Kroki, których nie ruszamy, z powodem (np. zdjęcie jest w bibliotece FIBO: osobny etap synchronizacji biblioteki).
     pub excluded: &'a HashMap<usize, String>,
+    /// Po przeniesieniu pliku (ścieżka bezwzględna skąd, dokąd), jeszcze przed zapisem „zrobione”: tu biblioteka FIBO dostaje nową ścieżkę zdjęcia.
+    /// Wywoływane też przy wznowieniu, więc musi być idempotentne.
+    pub moved: &'a dyn Fn(&str, &str),
 }
 
 enum Flow {
@@ -462,8 +465,7 @@ fn do_move(e: &Exec, plan: &mut Plan, step: &Step, prev: Option<StepState>, st: 
             return skip("zdjęcie nie zostało przeniesione");
         }
         let od = o.dst.clone().ok_or("krok bez celu")?;
-        let Some(newn) = side_name(step.src.name(), o.src.name(), od.name()) else { return skip("nie da się ustalić nazwy obok zdjęcia") };
-        let nk = Key::new(&od.disk, &join_rel(&od.dir(), &newn));
+        let Some(nk) = rider_dst(&step.src, &o.src, &od) else { return skip("nie da się ustalić nazwy obok zdjęcia") };
         if step.dst.as_ref() != Some(&nk) && !case_exists_key_same(plan, step.i, &nk) {
             for s in plan.steps.iter_mut() {
                 if s.i == step.i {
@@ -490,6 +492,7 @@ fn do_move(e: &Exec, plan: &mut Plan, step: &Step, prev: Option<StepState>, st: 
         let obs = Observed { src_exists: sp.is_file(), dst_exists_ok: sha_is(&dp, &pre.sha, e.ctl), q_exists: qp.exists(), same_disk: same };
         match reconcile_move(p, &obs) {
             Resume::Done => {
+                (e.moved)(&sp.display().to_string(), &dp.display().to_string());
                 e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
                 return Ok(Flow::Next);
             }
@@ -554,6 +557,7 @@ fn do_move(e: &Exec, plan: &mut Plan, step: &Step, prev: Option<StepState>, st: 
     if same {
         fs::rename(&sp, &dp).map_err(|x| format!("przeniesienie „{}”: {x}", step.src.rel))?;
         (e.hook)("after_rename")?;
+        (e.moved)(&sp.display().to_string(), &dp.display().to_string());
         e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
         return Ok(Flow::Next);
     }
@@ -589,6 +593,7 @@ fn finish_cross(e: &Exec, step: &Step, sp: &Path, dp: &Path, qp: &Path, skip: &d
         return skip("kopia docelowa nie zgadza się z oryginałem");
     }
     if !sp.is_file() {
+        (e.moved)(&sp.display().to_string(), &dp.display().to_string());
         e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
         return Ok(Flow::Next);
     }
@@ -602,6 +607,7 @@ fn finish_cross(e: &Exec, step: &Step, sp: &Path, dp: &Path, qp: &Path, skip: &d
     }
     fs::rename(sp, &q).map_err(|x| format!("kwarantanna „{}”: {x}", step.src.rel))?;
     (e.hook)("after_quarantine")?;
+    (e.moved)(&sp.display().to_string(), &dp.display().to_string());
     e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
     Ok(Flow::Next)
 }
@@ -669,6 +675,11 @@ pub struct UndoReport {
 
 /// Cofa wykonane kroki w odwrotnej kolejności (wszystkie albo wybrane). NIGDY niczego nie kasuje: nadmiar trafia do kwarantanny cofnięcia.
 pub fn undo_run(plan: &Plan, batch: &str, live: &dyn Live, journal: &Journal, ctl: &Ctl, only: Option<&HashSet<usize>>) -> Result<UndoReport, String> {
+    undo_run_with(plan, batch, live, journal, ctl, only, &|_, _| {})
+}
+
+/// Jak `undo_run`, a `moved(skąd, dokąd)` informuje o każdym pliku, który wrócił na dawne miejsce (biblioteka FIBO wraca do dawnych ścieżek).
+pub fn undo_run_with(plan: &Plan, batch: &str, live: &dyn Live, journal: &Journal, ctl: &Ctl, only: Option<&HashSet<usize>>, moved: &dyn Fn(&str, &str)) -> Result<UndoReport, String> {
     let st = journal.state();
     let plan = st.plan.clone().unwrap_or_else(|| plan.clone());
     let mut rep = UndoReport::default();
@@ -726,6 +737,7 @@ pub fn undo_run(plan: &Plan, batch: &str, live: &dyn Live, journal: &Journal, ct
                         fs::create_dir_all(p).map_err(|x| x.to_string())?;
                     }
                     fs::rename(&dp, &sp).map_err(|x| x.to_string())?;
+                    moved(&dp.display().to_string(), &sp.display().to_string());
                 } else {
                     let Some(qf) = qfile else {
                         rep.problems.push(format!("Oryginału „{}” już nie ma w kwarantannie: nie cofam, nowy plik zostaje.", step.src.rel));
@@ -741,6 +753,7 @@ pub fn undo_run(plan: &Plan, batch: &str, live: &dyn Live, journal: &Journal, ct
                     }
                     fs::rename(&qf, &tgt).map_err(|x| x.to_string())?;
                     if dst_ok {
+                        moved(&dp.display().to_string(), &tgt.display().to_string());
                         // Nowy egzemplarz idzie do kwarantanny cofnięcia (nie kasujemy).
                         let dq = unique_free(&qpath(&dm, &format!("{batch}_cofniecie"), &d.rel));
                         if let Some(p) = dq.parent() {

@@ -1921,7 +1921,7 @@ fn carry_sidecar(src_photo: &Path, dst_photo: &Path, copy: bool) {
 }
 
 /// Zapisuje w bazie nowe miejsce zdjęcia po przeniesieniu pliku.
-fn relocate_in_db(state: &AppState, id: i64, target: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn relocate_in_db(state: &AppState, id: i64, target: &Path, dest: &Path) -> Result<(), String> {
     let new_name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     // Nieaktualny wiersz o tej ścieżce (pliku już nie ma) nie może zablokować przeniesienia.

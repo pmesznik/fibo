@@ -32,7 +32,7 @@ fn prepared(w: &World) -> (Inventory, Plan, Journal) {
 fn exec_with(w: &World, plan: &Plan, j: &Journal, ctl: &Ctl, hook: &dyn Fn(&str) -> Result<(), String>) -> Result<ExecOutcome, String> {
     let live = w.live();
     let none = HashMap::new();
-    run_execute(&Exec { plan, batch: "B1", live: &live, journal: j, ctl, progress: &noprog, hook, batch_size: 2, excluded: &none })
+    run_execute(&Exec { plan, batch: "B1", live: &live, journal: j, ctl, progress: &noprog, hook, batch_size: 2, excluded: &none, moved: &|_, _| {} })
 }
 
 fn run_ok(w: &World, plan: &Plan, j: &Journal) -> ExecOutcome {
@@ -210,7 +210,7 @@ fn pause_boundary_cancel_and_resume() {
             ctl.set(2);
         }
     };
-    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &ctl, progress: &prog, hook: &nohook, batch_size: 2, excluded: &none }).unwrap();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &ctl, progress: &prog, hook: &nohook, batch_size: 2, excluded: &none, moved: &|_, _| {} }).unwrap();
     assert_eq!(out, ExecOutcome::Cancelled);
     assert!(before.is_subset(&contents(&w)));
     ctl.set(0);
@@ -269,11 +269,11 @@ fn disk_unplugged_mid_run_halts_and_resumes_without_loss() {
         }
         Ok(())
     };
-    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &hook, batch_size: 2, excluded: &none }).unwrap();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &hook, batch_size: 2, excluded: &none, moved: &|_, _| {} }).unwrap();
     assert!(matches!(out, ExecOutcome::Halted(_)), "{out:?}");
     assert!(before.is_subset(&contents(&w)));
     fl.off.set(None);
-    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 2, excluded: &none }).unwrap();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 2, excluded: &none, moved: &|_, _| {} }).unwrap();
     assert!(matches!(out, ExecOutcome::Finished { .. }), "{out:?}");
     assert_eq!(analyze(&w.inventory()).dup_groups, 0);
 }
@@ -363,7 +363,7 @@ fn excluded_steps_are_skipped_with_a_reason() {
     let mut ex = HashMap::new();
     ex.insert(mv.i, "zdjęcie jest w bibliotece FIBO".to_string());
     let live = w.live();
-    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 5, excluded: &ex }).unwrap();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 5, excluded: &ex, moved: &|_, _| {} }).unwrap();
     assert!(matches!(out, ExecOutcome::Finished { skipped: 1, .. }), "{out:?}");
     assert!(abs(&w.mounts["C"], "Telefon/DCIM/d.jpg").is_file());
     let st = j.state();

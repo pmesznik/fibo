@@ -422,7 +422,25 @@ pub fn side_name(sc: &str, from: &str, to: &str) -> Option<String> {
 }
 
 fn is_side_ext(name: &str) -> bool {
-    name.rsplit_once('.').map_or(false, |(_, e)| crate::geo_core::SIDECAR_EXT.contains(&e.to_lowercase().as_str()))
+    name.to_lowercase().ends_with(".fibo.json") || name.rsplit_once('.').map_or(false, |(_, e)| crate::geo_core::SIDECAR_EXT.contains(&e.to_lowercase().as_str()))
+}
+
+/// Podfolder FIBO z kopią oryginału sprzed edycji („Przywróć oryginał”): jedzie ze zdjęciem.
+pub const ORIGINALS: &str = ".originals";
+
+/// Dokąd jedzie plik towarzyszący, gdy jego zdjęcie jedzie z `owner_src` do `owner_dst`: obok zdjęcia (nazwa pochodna) albo do jego podfolderu .originals.
+pub fn rider_dst(rider: &Key, owner_src: &Key, owner_dst: &Key) -> Option<Key> {
+    if rider.disk != owner_src.disk {
+        return None;
+    }
+    if rider.dir() == owner_src.dir() {
+        let n = side_name(rider.name(), owner_src.name(), owner_dst.name())?;
+        Some(Key::new(&owner_dst.disk, &join_rel(&owner_dst.dir(), &n)))
+    } else if rider.dir() == join_rel(&owner_src.dir(), ORIGINALS) && rider.name().eq_ignore_ascii_case(owner_src.name()) {
+        Some(Key::new(&owner_dst.disk, &join_rel(&join_rel(&owner_dst.dir(), ORIGINALS), owner_dst.name())))
+    } else {
+        None
+    }
 }
 
 /// Pliki towarzyszące → zdjęcie, do którego należą (ten sam folder, ta sama nazwa albo rdzeń nazwy). Plik, który pasuje do kilku zdjęć naraz
@@ -439,8 +457,17 @@ pub fn riders_of(inv: &Inventory) -> HashMap<Key, Key> {
             let stem = name.rsplit_once('.').map_or(name.clone(), |x| x.0.to_string());
             for r in fs_.iter().filter(|r| is_side_ext(r.key().name())) {
                 let rn = r.key().name().to_lowercase();
-                let base = rn.rsplit_once('.').map_or(rn.clone(), |x| x.0.to_string());
+                let base = match rn.strip_suffix(".fibo.json") {
+                    Some(b) => b.to_string(),
+                    None => rn.rsplit_once('.').map_or(rn.clone(), |x| x.0.to_string()),
+                };
                 if base == stem || base == name {
+                    claim.entry(r.key()).or_default().push(f.key());
+                }
+            }
+            // Kopia oryginału sprzed edycji w podfolderze .originals.
+            if let Some(od) = dirs.get(&(f.disk.clone(), join_rel(&f.key().dir(), ORIGINALS).to_lowercase())) {
+                for r in od.iter().filter(|r| r.key().name().to_lowercase() == name) {
                     claim.entry(r.key()).or_default().push(f.key());
                 }
             }
@@ -511,12 +538,12 @@ pub fn build_plan(inv: &Inventory, dec: &Decisions, version: u32) -> Plan {
             moves.push(Step { i: 0, kind: StepKind::Move, src: kk.clone(), dst: Some(dst.clone()), wit: None, pre: pre_of(keep), rider_of: None });
             for (rk, ok) in riders.iter().filter(|(_, o)| **o == kk).collect::<std::collections::BTreeMap<_, _>>() {
                 let Some(rf) = by_key.get(rk) else { continue };
-                let Some(newn) = side_name(rk.name(), ok.name(), dst.name()) else { continue };
-                let mut rd = Key::new(&dst.disk, &join_rel(&dst.dir(), &newn));
+                let Some(mut rd) = rider_dst(rk, ok, &dst) else { continue };
+                let base_rd = rd.clone();
                 let mut n = 1;
                 while taken.contains(&(rd.disk.clone(), ci(&rd.rel))) {
                     n += 1;
-                    rd = Key::new(&dst.disk, &join_rel(&dst.dir(), &format!("({n}) {newn}")));
+                    rd = Key::new(&base_rd.disk, &join_rel(&base_rd.dir(), &format!("({n}) {}", base_rd.name())));
                 }
                 taken.insert((rd.disk.clone(), ci(&rd.rel)));
                 moves.push(Step { i: 0, kind: StepKind::Move, src: rk.clone(), dst: Some(rd), wit: None, pre: pre_of(rf), rider_of: Some(kk.clone()) });
