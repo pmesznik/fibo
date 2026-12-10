@@ -278,3 +278,63 @@ describe('Porządki: osobna akcja przy każdym katalogu grupy', () => {
     expect(document.querySelectorAll('.copy.sel').length).toBe(2)
   })
 })
+
+describe('Porządki: Wstecz, raport tekstowy i kwarantanna', () => {
+  const trio = { id: 't1', files: 3, bytes: 3e9, members: ['Z:\\Foto\\Urlop', 'Z:\\Foto\\Urlop - kopia', 'Z:\\Foto\\Urlop (2)'] }
+  const open = async () => {
+    answers.diskops_session_info = { savedAt: 1765000000, stage: 'select', roots: ['Z:\\'], groups: 1, opsTotal: 0, opsDone: 0, bytesDone: 0, missing: [] }
+    answers.diskops_session_resume = { kind: 'select', roots: ['Z:\\'], journal: '', groups: [trio], ui: { picked: ['Z:\\'] }, changed: [] }
+    render(<App />)
+    tab('Porządki')
+    fireEvent.click(await screen.findByRole('button', { name: /Wznów/ }))
+    await screen.findByText(/Zduplikowane katalogi/)
+  }
+
+  it('z planu można wrócić do wyboru katalogów, a przyciski startu są na dolnym pasku', async () => {
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: /Zaznacz kopie/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Dalej: plan i kontrola/ }))
+    await screen.findByText(/Plan i kontrola przed startem/)
+    const dock = document.querySelector('.dc .dock') as HTMLElement
+    expect(dock.textContent).toMatch(/Uruchom tryb próbny/)
+    expect(dock.textContent).toMatch(/Rozpocznij przenoszenie z weryfikacją/)
+    fireEvent.click(screen.getByRole('button', { name: /^← Wstecz$/ }))
+    await screen.findByText(/Zduplikowane katalogi/)
+    expect(document.querySelectorAll('.copy.sel').length).toBe(2)
+  })
+
+  it('raport tekstowy zawiera wersję, wybory i plan, a „Zapisz do pliku” woła program', async () => {
+    answers.diskops_report_save = 'C:\\dziennik\\raport-1.txt'
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: /Zaznacz kopie/ }))
+    fireEvent.click(screen.getByText('Raport tekstowy'))
+    const box = (await screen.findByLabelText('Treść raportu')) as HTMLTextAreaElement
+    expect(box.value).toMatch(/RAPORT FIBO/)
+    expect(box.value).toMatch(/Wersja FIBO:/)
+    expect(box.value).toMatch(/Urlop - kopia/)
+    fireEvent.click(screen.getByRole('button', { name: /Zapisz do pliku/ }))
+    await waitFor(() => expect(invoked.some((i) => i.cmd === 'diskops_report_save')).toBe(true))
+    await screen.findByText(/raport-1\.txt/)
+  })
+
+  it('kwarantanna: lista z kopią, potwierdzenie i opróżnianie tylko zaznaczonych z kopią', async () => {
+    answers.diskops_quarantine_list = [
+      { path: 'Z:\\_FIBO_do_usuniecia\\Dania-1', name: 'Dania-1', bytes: 1e9, files: 10, orig: 'Z:\\Foto\\Dania', copy: 'D:\\FIBO\\Dania', copyExists: true },
+      { path: 'Z:\\_FIBO_do_usuniecia\\Inne-2', name: 'Inne-2', bytes: 1e6, files: 1, orig: null, copy: null, copyExists: false },
+    ]
+    answers.diskops_quarantine_empty = [{ path: 'Z:\\_FIBO_do_usuniecia\\Dania-1', status: 'done', message: 'usunięto, kopia zweryfikowana', bytes: 1e9 }]
+    render(<App />)
+    tab('Porządki')
+    await screen.findByLabelText('Kwarantanna')
+    const btn = () => screen.getByRole('button', { name: /(Opróżnij kwarantannę|Na pewno)/ }) as HTMLButtonElement
+    expect(btn().textContent).toMatch(/\(1\)/)
+    fireEvent.click(btn())
+    expect(invoked.some((i) => i.cmd === 'diskops_quarantine_empty')).toBe(false)
+    fireEvent.click(btn())
+    await waitFor(() => {
+      const c = invoked.find((i) => i.cmd === 'diskops_quarantine_empty')
+      expect((c!.args as { paths: string[] }).paths).toEqual(['Z:\\_FIBO_do_usuniecia\\Dania-1'])
+    })
+    await screen.findByText(/usunięto, kopia zweryfikowana/)
+  })
+})

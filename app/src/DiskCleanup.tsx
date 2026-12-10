@@ -1,9 +1,10 @@
 import { ScanPulse } from './ScanPulse'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
+import { getVersion } from '@tauri-apps/api/app'
 import { Check, FolderOpen, Lock, Pause, RefreshCw, ScanSearch, Trash2, X } from './FiboIcons'
 import {
-  diskopsAck, diskopsBlocked, diskopsControl, diskopsGone, diskopsDrives, diskopsState, diskopsPlan, diskopsScan, diskopsScanCancel, diskopsScanControl, diskopsSessionDiscard, diskopsSessionInfo, diskopsSessionResume, diskopsSessionSave, diskopsStart, pickFolder, type ChangedDir, type SessionInfo, type ScanEvent, type ScanFeed, type ScanGroup, type DiskAction, type DiskEvent, type DiskOp, type DiskOptions, type DiskPlan, type DiskReport,
+  diskopsAck, diskopsBlocked, diskopsQuarantineEmpty, diskopsQuarantineList, diskopsReportSave, type QEntry, type QResult, diskopsControl, diskopsGone, diskopsDrives, diskopsState, diskopsPlan, diskopsScan, diskopsScanCancel, diskopsScanControl, diskopsSessionDiscard, diskopsSessionInfo, diskopsSessionResume, diskopsSessionSave, diskopsStart, pickFolder, type ChangedDir, type SessionInfo, type ScanEvent, type ScanFeed, type ScanGroup, type DiskAction, type DiskEvent, type DiskOp, type DiskOptions, type DiskPlan, type DiskReport,
   type DriveInfo,
 } from './api'
 import { dirOf, isInside } from './dupTree'
@@ -16,6 +17,7 @@ import { dirOf, isInside } from './dupTree'
  */
 
 type Step = 1 | 2 | 3 | 4 | 5 | 6
+const QUAR = '_FIBO_do_usuniecia'
 const STEPS = ['Dysk', 'Analiza', 'Duplikaty', 'Plan i miejsce', 'Centrum operacji', 'Raport']
 
 type Copy = { path: string; bytes: number; files: number; locked: boolean }
@@ -112,6 +114,15 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   const [journal, setJournal] = useState('')
   const [startedAt, setStartedAt] = useState(0)
   const [elapsed, setElapsed] = useState(0)
+  const [version, setVersion] = useState('')
+  const [quar, setQuar] = useState<QEntry[] | null>(null)
+  const [quarSel, setQuarSel] = useState<Set<string>>(new Set())
+  const [quarBusy, setQuarBusy] = useState(false)
+  const [quarConfirm, setQuarConfirm] = useState(false)
+  const [quarRes, setQuarRes] = useState<QResult[]>([])
+  const [repOpen, setRepOpen] = useState(false)
+  const [repSaved, setRepSaved] = useState('')
+  const topRef = useRef<HTMLDivElement>(null)
   const dryRef = useRef(false)
   const foundRef = useRef<ScanGroup[] | null>(null)
   const stepRef = useRef<Step>(1)
@@ -124,6 +135,24 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   useEffect(() => { onBusy?.(working) }, [working, onBusy])
 
   useEffect(() => { diskopsDrives().then(setDrives).catch(() => setDrives([])) }, [])
+  useEffect(() => { getVersion().then(setVersion).catch(() => {}) }, [])
+  // Po zmianie kroku wracamy na górę ekranu, żeby nie zostać w połowie poprzedniego widoku.
+  useEffect(() => { topRef.current?.scrollIntoView?.({ block: 'start' }) }, [step])
+  const loadQuar = () => diskopsQuarantineList(picked).then((q) => { setQuar(q ?? []); setQuarSel(new Set((q ?? []).filter((e) => e.copyExists).map((e) => e.path))) }).catch(() => setQuar([]))
+  useEffect(() => { if (step === 1 || step === 6) { setQuarConfirm(false); loadQuar() } }, [step]) // eslint-disable-line react-hooks/exhaustive-deps
+  const emptyQuar = async () => {
+    if (!quarConfirm) { setQuarConfirm(true); return }
+    setQuarBusy(true); setQuarConfirm(false)
+    try {
+      const r = await diskopsQuarantineEmpty([...quarSel])
+      setQuarRes(r ?? [])
+      const ok = (r ?? []).filter((x) => x.status === 'done')
+      if (ok.length) say(`Opróżniono kwarantannę: ${ok.length} katalogów, ${fmtB(ok.reduce((n, x) => n + x.bytes, 0))}.`, 'ok')
+      if ((r ?? []).some((x) => x.status !== 'done')) say('Część katalogów została w kwarantannie: szczegóły są pod listą.', 'err')
+      onChanged()
+    } catch (e) { say(`${e}`, 'err') }
+    finally { setQuarBusy(false); loadQuar() }
+  }
   const driveList = useMemo<DriveInfo[]>(() => {
     if (drives.length) return drives
     return []
@@ -407,6 +436,88 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     <div className="stepper">{STEPS.map((t, i) => <span key={t} className={i + 1 === step ? 'on' : i + 1 < step ? 'done' : ''}><b>{i + 1 < step ? '✓' : i + 1}</b>{t}</span>)}</div>
   )
 
+
+  const inQuar = report && !report.dryRun ? report.results.filter((r) => r.status === 'done' && r.message.includes(QUAR)).reduce((n, r) => n + r.bytes, 0) : 0
+  /* ---------- kwarantanna ---------- */
+  const quarantinePanel = (step === 1 || step === 6) && quar && (quar.length > 0 || quarRes.length > 0) ? (
+    <div className="sec" role="region" aria-label="Kwarantanna" style={{ borderColor: 'var(--warn)' }}>
+      <h3>Kwarantanna „{QUAR}”: {quar.length} {quar.length === 1 ? 'katalog' : 'katalogów'}, {fmtB(quar.reduce((n, e) => n + e.bytes, 0))}</h3>
+      <p className="muted" style={{ margin: '0 0 8px', fontSize: 13 }}>Na dyskach bez Kosza oryginał po przeniesieniu nie jest kasowany, tylko odkładany tutaj. FIBO nigdy nie czyści tego folderu sam. Opróżnienie usuwa trwale tylko te katalogi, których kopia docelowa istnieje i ma identyczne sumy SHA-256 (sprawdzam to tuż przed usunięciem).</p>
+      {quar.map((e) => (
+        <label key={e.path} className="copy" style={{ display: 'flex', gap: 10, alignItems: 'center', cursor: e.copyExists ? 'pointer' : 'default' }}>
+          <input type="checkbox" checked={quarSel.has(e.path)} disabled={!e.copyExists || quarBusy} onChange={() => setQuarSel((x) => { const n = new Set(x); if (n.has(e.path)) n.delete(e.path); else n.add(e.path); return n })} />
+          <div className="info" style={{ flex: 1, minWidth: 0 }}><div className="path mono" title={e.path}><bdi>{e.path}</bdi></div>
+            <div className="facts"><span>{fmtB(e.bytes)}</span><span>{fmt(e.files)} plików</span>{e.orig && <span title={e.orig}>było w: <bdi>{e.orig}</bdi></span>}</div>
+            {e.copy && <div className="muted" style={{ fontSize: 12.5 }}>kopia: <bdi>{e.copy}</bdi></div>}</div>
+          {e.copyExists ? <span className="chip ok sm">kopia jest</span> : <span className="chip err sm">{e.copy ? 'brak kopii' : 'brak w dzienniku'}</span>}
+        </label>
+      ))}
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 10 }}>
+        <button className="danger" disabled={quarBusy || quarSel.size === 0 || working} onClick={emptyQuar}>{quarBusy ? 'Porównuję i usuwam…' : quarConfirm ? `Na pewno? Usunę trwale ${quarSel.size} katalogów po porównaniu z kopią` : `Opróżnij kwarantannę (${quarSel.size})`}</button>
+        {quarConfirm && <button onClick={() => setQuarConfirm(false)}>Anuluj</button>}
+        <button onClick={loadQuar} disabled={quarBusy}><RefreshCw size={15} /> Odśwież</button>
+      </div>
+      {quarRes.length > 0 && <ul style={{ margin: '10px 0 0', paddingLeft: 18, fontSize: 13 }}>{quarRes.map((r) => <li key={r.path}><span className={`chip sm ${r.status === 'done' ? 'ok' : 'err'}`}>{r.status === 'done' ? 'usunięto' : r.status === 'refused' ? 'nie ruszono' : 'błąd'}</span> <bdi className="mono">{leafOf(r.path)}</bdi> <span className="muted">{r.message}</span></li>)}</ul>}
+    </div>
+  ) : null
+
+  /* ---------- raport tekstowy ---------- */
+  const buildReport = () => {
+    const L: string[] = []
+    const t = new Date()
+    L.push(`RAPORT FIBO / Porządki na dysku`)
+    L.push(`Wersja FIBO: ${version || 'nieznana'} · ${t.toLocaleString('pl-PL')} · ekran: ${step} (${STEPS[step - 1]})`)
+    L.push(`Dyski: ${driveList.map((d) => `${d.root} ${kindLabel(d.kind)} wolne ${fmtB(d.free)} z ${fmtB(d.total)}`).join('; ') || 'brak danych'}`)
+    L.push(`Przeszukiwane: ${picked.join(', ') || '-'}`)
+    L.push(`Skan: ${scanning ? (scanPaused ? 'wstrzymany' : 'trwa') : found ? (partial ? 'przerwany, lista niepełna' : 'zakończony') : 'nie uruchomiono'}${found ? `, grup potwierdzonych: ${groups.length}, do odzyskania ${fmtB(reclaim)}` : ''}${prelim.length ? `, wstępnych: ${prelim.length}` : ''}`)
+    if (changed.size) L.push(`Zmienione od zapisu: ${changed.size}`)
+    const q = runSel ?? selected
+    if (q.length) {
+      L.push('', `ZAZNACZONE (${q.length}, ${fmtB(q.reduce((n, c) => n + c.bytes, 0))}); cel: ${anyMove ? destDir || '-' : '-'}; po weryfikacji oryginał: ${after === 'trash' ? (noBin ? 'kwarantanna' : 'Kosz') : 'zostaje'}`)
+      for (const c of q) L.push(`- [${actLabel(actOf(c.path))}] ${c.path} (${fmtB(c.bytes)}, ${fmt(c.files)} plików) · zostaje: ${(() => { const g = allCopies.find((x) => x.path === c.path)?.g; return g ? keeperOf(g) : '?' })()}`)
+    }
+    if (plan) {
+      L.push('', 'PLAN I KONTROLE')
+      if (plan.space) L.push(`Miejsce: potrzeba ${fmtB(plan.space.need)}, wolne ${fmtB(plan.space.free)}, rezerwa ${fmtB(plan.space.margin)}: ${plan.space.level}`)
+      for (const c of plan.checks) L.push(`- [${c.level}] ${c.title}: ${c.text}`)
+    }
+    if (planErr) L.push(`Błąd planu: ${planErr}`)
+    if (dry.report) L.push('', `TRYB PRÓBNY: ${dry.report.results.length} katalogów, ${fmtB(dry.report.bytesDone)}; wyniki: ${dry.report.results.map((r) => `${leafOf(r.source)}=${r.status}`).join(', ')}`)
+    if (ev && step === 5) L.push('', `W TOKU: faza ${ev.phase}, katalog ${ev.item + 1}/${ev.items} „${ev.leaf}”, zweryfikowano ${fmtB(ev.verified)} z ${fmtB(ev.totalBytes)}, pliki ${fmt(ev.filesDone)}/${fmt(ev.filesTotal)}${ev.message ? `, komunikat: ${ev.message}` : ''}`)
+    if (report) {
+      const ok = report.results.filter((r) => r.status === 'done'), bad = report.results.filter((r) => r.status !== 'done')
+      L.push('', `WYNIK${report.dryRun ? ' (symulacja)' : ''}: udało się ${ok.length}, nie udało się / pominięto ${bad.length}${report.aborted ? ', przerwano' : ''}${report.resumable ? ', można wznowić' : ''}; przetworzono ${fmtB(report.bytesDone)}, zwolniono ${fmtB(Math.max(0, report.freed - inQuar))}${inQuar ? `, w kwarantannie ${fmtB(inQuar)}` : ''}`)
+      for (const r of report.results) L.push(`- ${r.status === 'done' ? 'OK' : r.status === 'failed' ? 'BŁĄD' : r.status === 'changed' ? 'ZMIENIONY' : 'POMINIĘTO'} [${actLabel(actOf(r.source))}] ${r.source}${r.dest ? ` -> ${r.dest}` : ''} · ${fmtB(r.bytes)}, ${fmt(r.files)} plików · ${r.message}`)
+    }
+    if (quar && quar.length) {
+      L.push('', `KWARANTANNA (${QUAR}): ${quar.length} katalogów, ${fmtB(quar.reduce((n, e) => n + e.bytes, 0))}`)
+      for (const e of quar) L.push(`- ${e.path} (${fmtB(e.bytes)}) było w: ${e.orig ?? '?'} · kopia: ${e.copy ?? 'brak w dzienniku'} ${e.copyExists ? '(jest)' : '(NIE MA)'}`)
+    }
+    if (quarRes.length) { L.push('', 'OPRÓŻNIANIE KWARANTANNY'); for (const r of quarRes) L.push(`- ${r.status} ${r.path}: ${r.message}`) }
+    if (log.length) { L.push('', 'OSTATNIE WPISY (ekran operacji)'); L.push(...log.slice(-15).map((x) => `  ${x}`)) }
+    if (journal) L.push('', `Pełny dziennik: ${journal}`)
+    return L.join('\n')
+  }
+  const copyText = async (text: string) => {
+    try { await navigator.clipboard.writeText(text); return true } catch { /* awaryjnie: zaznaczenie i kopiowanie polecenia systemu */ }
+    const a = document.createElement('textarea'); a.value = text; document.body.appendChild(a); a.select()
+    try { return document.execCommand('copy') } finally { a.remove() }
+  }
+  const reportText = repOpen ? buildReport() : ''
+  const reportPanel = (
+    <details className="sec" open={repOpen} onToggle={(e) => setRepOpen((e.currentTarget as HTMLDetailsElement).open)}>
+      <summary><b>Raport tekstowy</b> <span className="muted">(co się udało, co nie, z przyczynami: do wklejenia w czacie)</span></summary>
+      {repOpen && <div className="sec-body">
+        <textarea className="mono" readOnly aria-label="Treść raportu" value={reportText} style={{ width: '100%', minHeight: 180, maxHeight: 360, fontSize: 12.5 }} onFocus={(e) => e.currentTarget.select()} />
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 8 }}>
+          <button className="hook" onClick={async () => say((await copyText(reportText)) ? 'Raport skopiowany do schowka. Wklej go w czacie.' : 'Nie udało się skopiować: zaznacz tekst i skopiuj ręcznie.', 'ok')}>Kopiuj do schowka</button>
+          <button onClick={async () => { try { const f = await diskopsReportSave(reportText); setRepSaved(f); say('Raport zapisany.', 'ok') } catch (e) { say(`${e}`, 'err') } }}>Zapisz do pliku</button>
+        </div>
+        {repSaved && <p className="muted" style={{ fontSize: 12.5, margin: '8px 0 0' }}>Zapisano: <span className="mono">{repSaved}</span></p>}
+      </div>}
+    </details>
+  )
+
   let body = null
   if (step === 1) body = (
     <>
@@ -462,6 +573,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     body = (
       <>
         <div className="head"><div><h1 className="h1">Przeszukuję: {srcLabel || picked.join(', ')}</h1><p className="sub">Tryb tylko do odczytu. Można wstrzymać lub przerwać w dowolnej chwili, nic nie zostało zmienione.</p></div>
+          {finished && <button onClick={() => setStep(1)}>Wstecz</button>}
           {!finished && <div style={{ display: 'flex', gap: 10 }}>
             <button onClick={() => scanCtl(scanPaused ? 'resume' : 'pause')}>{scanPaused ? <><RefreshCw size={15} /> Wznów</> : <><Pause size={15} /> Wstrzymaj</>}</button>
             <button className="danger" onClick={() => { diskopsScanCancel() }}>Przerwij</button></div>}</div>
@@ -487,7 +599,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
   if (step === 3) body = (
     <>
       <div className="head"><div><h1 className="h1">Zduplikowane katalogi: {srcLabel}</h1><p className="sub">Zaznacz ptaszkiem katalogi, którymi chcesz się zająć. W każdej grupie jedna kopia zawsze zostaje.</p></div>
-        <button disabled={scanning} title={scanning ? 'Najpierw zakończ lub przerwij skan' : undefined} onClick={() => setStep(1)}>Inny dysk</button></div>
+        <button disabled={scanning} title={scanning ? 'Najpierw zakończ lub przerwij skan' : undefined} onClick={() => setStep(1)}>← Wstecz: inny dysk</button></div>
       <div className="kpis">
         <div className="kpi"><small>GRUP DUPLIKATÓW</small><b>{groups.length}</b><em>{allCopies.length - groups.length} zbędnych kopii</em></div>
         <div className="kpi"><small>DO ODZYSKANIA</small><b>{fmtB(reclaim)}</b></div>
@@ -582,7 +694,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     const free = sp?.free ?? destDrive?.free ?? 0
     body = (
       <>
-        <div className="head"><div><h1 className="h1">Plan i kontrola przed startem</h1><p className="sub">Nic jeszcze się nie dzieje. Sprawdź plan i uruchom najpierw tryb próbny.</p></div><button onClick={() => setStep(3)}>Wróć do wyboru</button></div>
+        <div className="head"><div><h1 className="h1">Plan i kontrola przed startem</h1><p className="sub">Nic jeszcze się nie dzieje. Sprawdź plan i uruchom najpierw tryb próbny.</p></div><button onClick={() => setStep(3)}>← Wstecz: wybór katalogów</button></div>
         {anyMove && (
           <div className="sec"><h3>Miejsce docelowe (dla katalogów do przeniesienia: {nOf('move')})</h3>
             <div className="opts">
@@ -605,7 +717,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
             <table><thead><tr><th>Katalog</th><th>Działanie</th><th className="n">Rozmiar</th></tr></thead><tbody>
               {selected.map((c) => <tr key={c.path}><td className="mono" title={c.path}>{c.path}</td><td>{actOf(c.path) === 'move' ? <span className="mono" title={`${destDir}\\${leafOf(c.path)}`}>→ {destDir}\{leafOf(c.path)}</span> : actOf(c.path) === 'trash' ? 'Do Kosza' : <span style={{ color: 'var(--err)' }}>Usunięcie trwałe</span>}</td><td className="n"><b>{fmtB(c.bytes)}</b></td></tr>)}
             </tbody></table>
-            {anyMove && <div className="opt" style={{ marginTop: 12 }}><div style={{ flex: 1 }}><b>Po weryfikacji, oryginały:</b><p>{noBin ? 'Dysk nie ma Kosza, więc oryginały trafią do folderu „_FIBO_do_usuniecia” na tym samym dysku. Miejsce zwolni się po ręcznym usunięciu go.' : 'Idą do Kosza Windows, skąd można je przywrócić.'}</p></div>
+            {anyMove && <div className="opt" style={{ marginTop: 12 }}><div style={{ flex: 1 }}><b>Po weryfikacji, oryginały:</b><p>{noBin ? 'Dysk nie ma Kosza, więc oryginały trafią do folderu „_FIBO_do_usuniecia” na tym samym dysku. Miejsce zwolni się dopiero po opróżnieniu kwarantanny (przycisk „Opróżnij kwarantannę” w widoku „Dysk” i w raporcie).' : 'Idą do Kosza Windows, skąd można je przywrócić.'}</p></div>
               <div className="seg"><button className={after === 'trash' ? 'on tr' : ''} onClick={() => setAfter('trash')}>{noBin ? 'Do kwarantanny' : 'Do Kosza'}</button><button className={after === 'keep' ? 'on' : ''} onClick={() => setAfter('keep')}>Zostaw</button></div></div>}
           </div>
           <div className="sec"><h3>Kontrole bezpieczeństwa</h3><div className="check">
@@ -616,13 +728,15 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
             <div className="ck ok"><span className="ci">✓</span><div><b>Brak internetu</b><p>Ta operacja nie łączy się z internetem. Każdy krok trafia do dziennika na tym komputerze.</p></div></div>
           </div></div>
         </div>
-        <div className="sec"><h3>Tryb próbny (symulacja)</h3><p className="muted" style={{ margin: '0 0 10px' }}>Przechodzi przez cały plan bez kopiowania i bez usuwania. Wynik trafia do dziennika.</p>
-          <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}><button className="tonal" disabled={dry.busy || hasErr} onClick={runDry}>{dry.busy ? 'Symuluję…' : 'Uruchom tryb próbny'}</button>
+        <div className="sec"><h3>Tryb próbny (symulacja)</h3><p className="muted" style={{ margin: '0 0 10px' }}>Przechodzi przez cały plan bez kopiowania i bez usuwania. Wynik trafia do dziennika. Przycisk „Uruchom tryb próbny” jest na dolnym pasku, który zawsze widać.</p>
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>{dry.busy && <span className="muted">Symuluję…</span>}
             {dry.report && <span className="chip ok"><Check size={14} /> Próba zakończona: {dry.report.results.length} katalogów, {fmt(dry.report.results.reduce((n, r) => n + r.files, 0))} plików, {fmtB(dry.report.bytesDone)}, 0 błędów</span>}</div></div>
         {anyDelete && <div className="sec" style={{ borderColor: 'var(--err)' }}><h3 style={{ color: 'var(--err)' }}>Potwierdź trwałe usunięcie ({nOf('delete')} {nOf('delete') === 1 ? 'katalog' : 'katalogów'})</h3><p className="muted" style={{ margin: '0 0 8px' }}>Trwale zniknie: <span className="mono">{selected.filter((c) => actOf(c.path) === 'delete').slice(0, 5).map((c) => leafOf(c.path)).join(', ')}{nOf('delete') > 5 ? ` i ${nOf('delete') - 5} kolejnych` : ''}</span>. Przed usunięciem FIBO porówna zawartość każdego z nich z kopią, która zostaje (w każdej grupie zostaje co najmniej jedna). Wpisz słowo <b>USUŃ</b>. Tego nie da się cofnąć.</p><input className="dir" aria-label="Słowo potwierdzające usunięcie" style={{ maxWidth: 240 }} type="text" value={word} onChange={(e) => setWord(e.target.value)} placeholder="USUŃ" /></div>}
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
+        <div className="dock glass"><div className="row" style={{ justifyContent: 'flex-end' }}>
+          <button onClick={() => setStep(3)}>← Wstecz</button>
+          <button className="tonal" disabled={dry.busy || hasErr} onClick={runDry}>{dry.busy ? 'Symuluję…' : 'Uruchom tryb próbny'}</button>
           <button className="hook" disabled={hasErr || needWord || !plan} onClick={start}>{anyDelete ? `Wykonaj plan (w tym trwałe usunięcie: ${nOf('delete')})` : anyMove && !anyTrash ? 'Rozpocznij przenoszenie z weryfikacją' : !anyMove ? 'Przenieś do Kosza' : 'Wykonaj plan'}</button>
-        </div>
+        </div></div>
       </>
     )
   }
@@ -642,7 +756,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
     const sfree = (srcDrive?.free ?? 0) + (ev?.freed ?? 0)
     const dfree = Math.max(0, (destDrive?.free ?? 0) - copied)
     return (
-      <div className="dc">{stepper}
+      <div className="dc" ref={topRef}>{stepper}
         <div className="head"><div><h1 className="h1">Centrum operacji</h1><p className="sub">{`Wykonuję plan: przenieś ${nOf('move', queue)}, Kosz ${nOf('trash', queue)}, usuń trwale ${nOf('delete', queue)}. Oryginał jest ruszany dopiero po potwierdzeniu kopii lub porównaniu z zachowanym katalogiem.`}</p></div>
           <span className="chip ok">Internet: 0 B wysłano · 0 połączeń zewnętrznych</span></div>
         <div className="ops">
@@ -698,6 +812,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
               <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>Pełny dziennik (skąd, dokąd, rozmiar, SHA-256, czas): <span className="mono">{journal}</span></div></div>
           </div>
         </div>
+        {reportPanel}
       </div>
     )
   }
@@ -708,7 +823,8 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
       {report.resumable && <div className="verdict warn" role="status"><span style={{ fontSize: 24 }}>!</span><div><b>Podłącz dysk i wróć do zakładki Porządki: pojawi się „Wznów”.</b><div className="muted">Skopiowane i zweryfikowane pliki są zapisane, oryginały nietknięte. Wznowienie ponownie sprawdzi sumy już skopiowanych plików.</div></div></div>}
       <div className="donebox"><span style={{ color: 'var(--ok)', fontSize: 38 }}>✓</span><div style={{ flex: 1 }}>
         <b style={{ fontSize: 18 }}>{report.dryRun ? 'Symulacja zakończona.' : `Wykonano ${fmtB(report.bytesDone)}: przeniesiono ${doneOf('move')}, do Kosza ${doneOf('trash')}, usunięto trwale ${doneOf('delete')}.`}</b>
-        <div className="muted">Zwolniono {fmtB(report.freed)} na dyskach źródłowych · 0 B wysłano do internetu</div></div></div>
+        <div className="muted">Zwolniono {fmtB(Math.max(0, report.freed - inQuar))} na dyskach źródłowych{inQuar > 0 ? `, a ${fmtB(inQuar)} czeka w kwarantannie` : ''} · 0 B wysłano do internetu</div></div></div>
+      {inQuar > 0 && <div className="verdict warn" role="status"><span style={{ fontSize: 22 }}>!</span><div><b>Oryginały są w folderze „{QUAR}” na dysku źródłowym.</b><div className="muted">To zamierzone: dysk nie ma Kosza, więc po zweryfikowanej kopii oryginał jest tylko odłożony na bok, a miejsce nie zostało jeszcze zwolnione. Kiedy będziesz pewien kopii, użyj „Opróżnij kwarantannę” poniżej.</div></div></div>}
       <div className="sec"><h3>Podsumowanie w wykresach</h3>
         <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'center' }}>
           <div style={{ textAlign: 'center' }}><Donut label="Udział katalogów: gotowe, nie wykonano, pominięto" parts={[
@@ -729,5 +845,5 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>{(found?.length ?? 0) > 0 && !report.resumable && <button className="hook" onClick={backToList}>Wróć do listy duplikatów{scanning ? ' (skan trwa dalej)' : ''}</button>}<button className={(found?.length ?? 0) > 0 && !report.resumable ? '' : 'hook'} disabled={scanning} title={scanning ? 'Skan jeszcze trwa' : undefined} onClick={() => { setSel(new Set()); startScan(picked) }}>Szukaj ponownie</button><button onClick={() => { setSel(new Set()); setStep(1) }}>Wybór dysku</button></div>
     </>
   )
-  return <div className="dc">{stepper}{body}</div>
+  return <div className="dc" ref={topRef}>{stepper}{body}{quarantinePanel}{reportPanel}</div>
 }

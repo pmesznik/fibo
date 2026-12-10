@@ -219,6 +219,60 @@ pub fn diskops_drives() -> Vec<DriveInfo> {
         .collect()
 }
 
+/// Wszystkie dzienniki przenoszenia (od najstarszego): z nich wiadomo, skąd i dokąd przeniesiono katalogi z kwarantanny.
+fn read_journals(app: &AppHandle) -> Vec<String> {
+    let Ok(dir) = app.path().app_data_dir().map(|d| d.join("dziennik")) else { return vec![] };
+    let mut files: Vec<_> = fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "jsonl") && p.file_name().map_or(false, |n| n.to_string_lossy().starts_with("duplikaty-"))).collect()).unwrap_or_default();
+    files.sort();
+    files.iter().flat_map(|f| fs::read_to_string(f).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>()).collect()
+}
+
+/// Foldery kwarantanny „_FIBO_do_usuniecia” na wszystkich dyskach i w podanych dodatkowo miejscach.
+#[tauri::command]
+pub async fn diskops_quarantine_list(app: AppHandle, roots: Vec<String>) -> Vec<core::QEntry> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut r: Vec<std::path::PathBuf> = sys::letters().into_iter().map(Into::into).collect();
+        r.extend(roots.into_iter().map(Into::into));
+        core::quarantine_list(&r, &read_journals(&app))
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Opróżnia wskazane katalogi kwarantanny, ale tylko po porównaniu SHA-256 z kopią docelową z dziennika (patrz `core::quarantine_empty`).
+#[tauri::command]
+pub async fn diskops_quarantine_empty(app: AppHandle, paths: Vec<String>) -> Result<Vec<core::QResult>, String> {
+    if RUNNING.load(Ordering::SeqCst) {
+        return Err("Przenoszenie jeszcze trwa. Opróżnij kwarantannę po jego zakończeniu.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let journal = read_journals(&app);
+        let (file, _) = journal_file(&app)?;
+        let f = Mutex::new(file);
+        let log = |l: &str| {
+            if let Ok(mut f) = f.lock() {
+                let _ = writeln!(f, "{l}");
+            }
+        };
+        Ok::<_, String>(core::quarantine_empty(&paths, &journal, &Ctl::default(), &log))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Zapisuje raport tekstowy obok dzienników i zwraca ścieżkę pliku.
+#[tauri::command]
+pub fn diskops_report_save(app: AppHandle, text: String) -> Result<String, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("dziennik");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let t = core::now();
+    let (y, m, d) = crate::civil_from_days(t / 86400);
+    let (hh, mm, ss) = (t % 86400 / 3600, t % 3600 / 60, t % 60);
+    let path = dir.join(format!("raport-{y:04}-{m:02}-{d:02}-{hh:02}{mm:02}{ss:02}.txt"));
+    fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanReport {
