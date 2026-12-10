@@ -378,3 +378,26 @@ export const diskopsQuarantineList = (roots: string[]) => invoke<QEntry[]>('disk
 /** Kasuje tylko to, co ma zweryfikowaną (SHA-256) kopię docelową zapisaną w dzienniku. */
 export const diskopsQuarantineEmpty = (paths: string[]) => invoke<QResult[]>('diskops_quarantine_empty', { paths })
 export const diskopsReportSave = (text: string) => invoke<string>('diskops_report_save', { text })
+
+/* ===== Katalogowanie zdjęć po miejscu i dacie (geo.rs): tylko odczyt, nic nie jest przenoszone ===== */
+export type GeoDir = { path: string; n: number; kind: 'good' | 'bulk' | 'unknown'; why: string; excluded: boolean; first: string | null; last: string | null; place: string | null; lat: number | null; lon: number | null }
+export type GeoCandidate = { path: string; name: string; score: number; have: number; fit: string }
+export type GeoGroup = {
+  id: number; name: string; place: string | null; n: number; videos: number; dups: number; days: number; first: string; last: string
+  lat: number | null; lon: number | null; gps: number; tzMixed: boolean; weakDates: number; candidates: GeoCandidate[]
+  bars: [number, number][]; sample: string[]; sources: string[]
+}
+export type GeoLeft = { screenshots: number; undated: number; fromName: number; badDate: number; home: number; small: number; homePlace: string | null; homeLat: number | null; homeLon: number | null }
+export type GeoParams = { gapHours: number; radiusKm: number; minPhotos: number; homeKm: number; home: [number, number] | null }
+export type GeoResult = { dirs: GeoDir[]; groups: GeoGroup[]; left: GeoLeft; params: GeoParams; files: number; videos: number; cloudOnly: number }
+export type GeoProgress = { phase: 'list' | 'read' | 'group' | ''; done: number; total: number; current: string }
+export type GeoState = { scanning: boolean; paused: boolean; progress: GeoProgress; hasResult: boolean }
+export const geoScan = (roots: string[], params?: GeoParams) => invoke<void>('geo_scan', { roots, params: params ?? null })
+export const geoControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<void>('geo_control', { cmd })
+export const geoState = () => invoke<GeoState>('geo_state')
+export const geoResult = () => invoke<GeoResult | null>('geo_result')
+export const geoRegroup = (params: GeoParams) => invoke<GeoResult>('geo_regroup', { params })
+export const geoSetExcluded = (paths: string[], excluded: boolean) => invoke<GeoResult>('geo_set_excluded', { paths, excluded })
+export const geoMerge = (ids: number[]) => invoke<GeoResult>('geo_merge', { ids })
+export const geoSplit = (id: number, at: number) => invoke<GeoResult>('geo_split', { id, at })
+export const geoGroupFiles = (id: number, limit = 200) => invoke<string[]>('geo_group_files', { id, limit })
