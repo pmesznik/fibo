@@ -67,6 +67,9 @@ import {
 const setCache = new WeakMap<number[], Set<number>>()
 const setOf = (a: number[]) => { let s = setCache.get(a); if (!s) { s = new Set(a); setCache.set(a, s) } return s }
 
+// Kreator „Pełny porządek” przenosi pliki i czeka na test na prawdziwych dyskach: w wydaniu jest schowany (kod zostaje).
+const SHOW_PELNY = false
+
 type Mode = 'library' | 'albums' | 'favs' | 'people' | 'dups' | 'disk' | 'geo' | 'book' | 'pelny' | 'map'
 type Sort = 'date-desc' | 'date-asc' | 'name' | 'rating' | 'size' | 'custom'
 type Group = 'year' | 'month' | 'none'
@@ -1280,7 +1283,7 @@ export default function App() {
       </button>
 
       <nav id="tabs" className="glass" aria-label="Widoki">
-        {TABS.map((t) => (
+        {TABS.filter((t) => t.id !== 'pelny' || SHOW_PELNY).map((t) => (
           <button key={t.id} className={`${(person && !person.memory ? 'people' : mode) === t.id ? 'active' : ''}${(t.id === 'disk' && diskBusy) || (t.id === 'book' && bookBusy) || (t.id === 'pelny' && pelnyBusy) ? ' working' : ''}`} title={t.id === 'disk' && diskBusy ? 'Porządki: trwa operacja' : t.id === 'book' && bookBusy ? 'Księga dysków: trwa skan' : undefined} aria-current={(person && !person.memory ? 'people' : mode) === t.id ? 'page' : undefined}
             // Przełączenie jako przejście: okno od razu reaguje na kliknięcie, a cięższy widok rysuje się bez blokowania.
             onClick={() => startTransition(() => { setMode(t.id); if (t.id === 'albums') setFolder(null); if (t.id === 'albums' || t.id === 'library') { setAlbumId(null); setPerson(null) } })}>
