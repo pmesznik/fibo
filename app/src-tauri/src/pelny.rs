@@ -15,13 +15,15 @@ use crate::book::{book, vols_for};
 use crate::book_core::Vols;
 use crate::diskops::sys;
 use crate::diskops_core::Ctl;
-use crate::pelny_exec::{self as exec, BackupOutcome, BackupProgress};
+use crate::pelny_exec::{self as exec, BackupOutcome, BackupProgress, ExecOutcome, ExecProgress, UndoReport, VerifyReport};
 use crate::pelny_core::{self as core, Analysis, BackupMode, DirDecision, DirStat, Decisions, DryReport, FsLive, Inventory, Plan, Role, Violation};
 
 static CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static BUSY: AtomicBool = AtomicBool::new(false);
 static W: Mutex<Option<Wizard>> = Mutex::new(None);
 static BCTL: OnceLock<Arc<Ctl>> = OnceLock::new();
+static ECTL: OnceLock<Arc<Ctl>> = OnceLock::new();
+static EX: Mutex<ExecLive> = Mutex::new(ExecLive { running: false, paused: false, progress: None, outcome: None, verify: None, undo: None });
 static BK: Mutex<BackupLive> = Mutex::new(BackupLive { running: false, paused: false, progress: None, outcome: None });
 
 fn ctl() -> Arc<Ctl> {
@@ -219,7 +221,7 @@ pub async fn pelny_state(app: AppHandle) -> Result<View, String> {
 pub async fn pelny_stage(app: AppHandle, stage: u8) -> Result<View, String> {
     tauri::async_runtime::spawn_blocking(move || {
         with(&app, |w| {
-            w.stage = stage.clamp(1, 5);
+            w.stage = stage.clamp(1, 7);
             save(&app, w);
             Ok(view(&app, w))
         })
@@ -320,7 +322,7 @@ pub struct DirChange {
 pub async fn pelny_set_dirs(app: AppHandle, changes: Vec<DirChange>) -> Result<View, String> {
     tauri::async_runtime::spawn_blocking(move || {
         with(&app, |w| {
-            if BUSY.load(Ordering::SeqCst) || backup_running() {
+            if BUSY.load(Ordering::SeqCst) || backup_running() || exec_running() {
                 return Err("Trwa próba na sucho albo kopia zapasowa. Poczekaj na jej koniec albo ją przerwij.".into());
             }
             for c in changes {
@@ -385,7 +387,7 @@ pub struct Options {
 pub async fn pelny_set_options(app: AppHandle, options: Options) -> Result<View, String> {
     tauri::async_runtime::spawn_blocking(move || {
         with(&app, |w| {
-            if BUSY.load(Ordering::SeqCst) || backup_running() {
+            if BUSY.load(Ordering::SeqCst) || backup_running() || exec_running() {
                 return Err("Trwa próba na sucho albo kopia zapasowa. Poczekaj na jej koniec albo ją przerwij.".into());
             }
             w.decisions.target_disk = options.target_disk.filter(|s| !s.is_empty());
@@ -411,8 +413,8 @@ pub async fn pelny_build(app: AppHandle) -> Result<View, String> {
             if w.analysis.is_none() {
                 return Err("Najpierw wykonaj analizę".into());
             }
-            if backup_running() {
-                return Err("Trwa kopia zapasowa. Poczekaj na jej koniec albo ją przerwij.".into());
+            if backup_running() || exec_running() {
+                return Err("Trwa kopia zapasowa albo wykonanie. Poczekaj na jej koniec albo ją przerwij.".into());
             }
             w.plan_version += 1;
             let plan = core::build_plan(&w.inv, &w.decisions, w.plan_version);
@@ -510,16 +512,38 @@ pub fn pelny_cancel() {
     ctl().set(2);
 }
 
-/// Raport tekstowy (do skopiowania albo zapisania): analiza, plan i wynik próby na sucho.
+/// Raport tekstowy (do skopiowania albo zapisania): analiza, plan, wynik próby na sucho, a po wykonaniu także przebieg i weryfikacja.
 #[tauri::command]
 pub async fn pelny_report(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let names: HashMap<String, String> = book(&app)?.disks()?.into_iter().map(|d| (d.id, d.name)).collect();
-        with(&app, |w| {
+        let mut text = with(&app, |w| {
             let a = w.analysis.as_ref().ok_or("Najpierw wykonaj analizę")?;
             let b = w.plan.as_ref().ok_or("Plan nie jest jeszcze zbudowany")?;
             Ok(core::report_text(&w.inv, a, &b.plan, w.dry.as_ref().map(|d| &d.1), &names))
-        })
+        })?;
+        if let Ok(v) = exec_view(&app) {
+            if v.done + v.skipped + v.undone > 0 {
+                text.push_str(&format!("\nWykonanie: wykonane kroki {}, pominięte {}, cofnięte {} z {}{}\n", v.done, v.skipped, v.undone, v.total, if v.finished { " (zakończone)" } else { " (nie zakończone)" }));
+                for (why, n) in &v.skip_reasons {
+                    text.push_str(&format!("  pominięto {n}: {why}\n"));
+                }
+                text.push_str("Nic nie zostało skasowane: oryginały i duplikaty leżą w folderach „_FIBO_do_usuniecia” na swoich dyskach, kopie zapasowe w „_FIBO_kopia”.\n");
+            }
+            if let Some(x) = &v.verify {
+                text.push_str(&format!("Weryfikacja: sprawdzono {}, w porządku {}, problemy {}\n", x.checked, x.ok, x.problems.len()));
+                for p in x.problems.iter().take(100) {
+                    text.push_str(&format!("  PROBLEM: {p}\n"));
+                }
+            }
+            if let Some(u) = &v.undo {
+                text.push_str(&format!("Cofnięcie: przywrócono {}, uwagi {}\n", u.restored, u.problems.len()));
+                for p in u.problems.iter().take(100) {
+                    text.push_str(&format!("  uwaga: {p}\n"));
+                }
+            }
+        }
+        Ok(text)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -687,4 +711,255 @@ pub fn pelny_backup_control(cmd: String) {
         "cancel" => c.set(2),
         _ => {}
     }
+}
+
+/* ===== Wykonanie (etap D), weryfikacja i cofanie ===== */
+
+struct ExecLive {
+    running: bool,
+    paused: bool,
+    progress: Option<ExecProgress>,
+    outcome: Option<ExecOutcome>,
+    verify: Option<VerifyReport>,
+    undo: Option<UndoReport>,
+}
+
+fn ectl() -> Arc<Ctl> {
+    ECTL.get_or_init(|| Arc::new(Ctl::default())).clone()
+}
+
+fn ex<R>(f: impl FnOnce(&mut ExecLive) -> R) -> R {
+    f(&mut EX.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn exec_running() -> bool {
+    ex(|e| e.running)
+}
+
+/// Kroki, których nie ruszamy, bo zdjęcie jest w bibliotece FIBO (opisy, tagi, twarze, albumy wskazują jego ścieżkę; poprawianie biblioteki to osobny etap).
+fn library_excluded(app: &AppHandle, plan: &Plan, mounts: &HashMap<String, PathBuf>) -> HashMap<usize, String> {
+    let mut out = HashMap::new();
+    let state = app.state::<crate::AppState>();
+    let Ok(conn) = state.db.lock() else { return out };
+    let Ok(mut st) = conn.prepare("SELECT 1 FROM photos WHERE path = ?1 COLLATE NOCASE LIMIT 1") else { return out };
+    for s in &plan.steps {
+        let Some(m) = mounts.get(&s.src.disk) else { continue };
+        let p = core::abs(m, &s.src.rel).display().to_string();
+        if st.exists([p]).unwrap_or(false) {
+            out.insert(s.i, "zdjęcie jest w bibliotece FIBO: jego opisy i albumy wskazują dotychczasową ścieżkę, więc na razie go nie ruszamy".to_string());
+        }
+    }
+    out
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDecision {
+    pub step: usize,
+    pub what: String,
+    pub detail: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecView {
+    pub running: bool,
+    pub paused: bool,
+    pub progress: Option<ExecProgress>,
+    pub outcome: Option<ExecOutcome>,
+    pub can_start: bool,
+    pub why_not: Option<String>,
+    pub total: usize,
+    pub done: usize,
+    pub skipped: usize,
+    pub undone: usize,
+    pub finished: bool,
+    pub decision: Option<PendingDecision>,
+    pub library_skipped: usize,
+    pub verify: Option<VerifyReport>,
+    pub undo: Option<UndoReport>,
+    /// Powody pominięć (najczęstsze najpierw) do pokazania w raporcie.
+    pub skip_reasons: Vec<(String, usize)>,
+}
+
+fn exec_view(app: &AppHandle) -> Result<ExecView, String> {
+    let b = backup_view(app)?;
+    let (plan, batch) = with(app, |w| Ok((w.plan.as_ref().map(|x| x.plan.clone()), w.run.clone())))?;
+    let (running, paused, progress, outcome, verify, undo) = ex(|e| (e.running, e.paused, e.progress.clone(), e.outcome.clone(), e.verify.clone(), e.undo.clone()));
+    let mut v = ExecView { running, paused, progress, outcome: outcome.clone(), can_start: false, why_not: None, total: 0, done: 0, skipped: 0, undone: 0, finished: false, decision: None, library_skipped: 0, verify, undo, skip_reasons: vec![] };
+    let (Some(p), Some((bt, ver))) = (plan, batch) else {
+        v.why_not = Some("Najpierw zbuduj plan i zrób kopię zapasową.".into());
+        return Ok(v);
+    };
+    v.total = p.steps.len();
+    if ver == p.version {
+        let st = core::Journal::new(&journal_path(app, &bt)?).state();
+        v.done = st.steps.values().filter(|s| **s == core::StepState::Done).count();
+        v.undone = st.steps.values().filter(|s| **s == core::StepState::Undone).count();
+        let mut reasons: HashMap<String, usize> = HashMap::new();
+        for s in st.steps.values() {
+            if let core::StepState::Skip(r) = s {
+                *reasons.entry(r.clone()).or_default() += 1;
+                v.skipped += 1;
+            }
+        }
+        v.library_skipped = reasons.iter().filter(|(k, _)| k.contains("bibliotece")).map(|(_, n)| *n).sum();
+        let mut rs: Vec<(String, usize)> = reasons.into_iter().collect();
+        rs.sort_by(|a, b| b.1.cmp(&a.1));
+        v.skip_reasons = rs;
+        v.finished = st.finished;
+        if let Some(ExecOutcome::Decision { step, what, detail }) = &outcome {
+            v.decision = Some(PendingDecision { step: *step, what: what.clone(), detail: detail.clone() });
+        }
+    }
+    if running {
+        v.why_not = Some("Wykonanie trwa.".into());
+    } else if backup_running() {
+        v.why_not = Some("Trwa kopia zapasowa.".into());
+    } else if !b.ready || p.backup.mode == BackupMode::Full && !p.backup.files.is_empty() && b.batch.is_none() {
+        v.why_not = Some("Najpierw zrób kopię zapasową (etap 5) i poczekaj na jej ponowne sprawdzenie.".into());
+    } else if let Some(w) = b.why_not.clone().filter(|_| b.batch.is_none()) {
+        v.why_not = Some(w);
+    } else if v.finished && v.undone == 0 {
+        v.why_not = Some("Plan został już wykonany.".into());
+    } else {
+        v.can_start = true;
+    }
+    Ok(v)
+}
+
+#[tauri::command]
+pub async fn pelny_exec_state(app: AppHandle) -> Result<ExecView, String> {
+    tauri::async_runtime::spawn_blocking(move || exec_view(&app)).await.map_err(|e| e.to_string())?
+}
+
+/// Start (albo wznowienie) wykonania: przenosi jedyne egzemplarze i odkłada duplikaty do kwarantanny `_FIBO_do_usuniecia`. Niczego nie kasuje.
+#[tauri::command]
+pub async fn pelny_exec_start(app: AppHandle) -> Result<ExecView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let v = exec_view(&app)?;
+        if !v.can_start {
+            return Err(v.why_not.unwrap_or_else(|| "Nie można uruchomić wykonania".into()));
+        }
+        let mounts = connected(&app)?;
+        let (plan, batch) = with(&app, |w| {
+            let b = w.plan.as_ref().ok_or("Najpierw zbuduj plan")?;
+            let r = w.run.clone().ok_or("Najpierw zrób kopię zapasową")?;
+            Ok((b.plan.clone(), r.0))
+        })?;
+        let excluded = library_excluded(&app, &plan, &mounts);
+        let jpath = journal_path(&app, &batch)?;
+        ectl().set(0);
+        ex(|e| {
+            e.running = true;
+            e.paused = false;
+            e.progress = None;
+            e.outcome = None;
+            e.undo = None;
+            e.verify = None;
+        });
+        std::thread::spawn(move || {
+            let free: HashMap<String, u64> = mounts.iter().filter_map(|(id, m)| sys::space(m).map(|s| (id.clone(), s.1))).collect();
+            let live = FsLive { mounts, free, cloud: Box::new(|md| crate::geo::cloud_only(md)) };
+            let journal = core::Journal::new(&jpath);
+            let progress = |p: &ExecProgress| ex(|e| e.progress = Some(p.clone()));
+            let hook = |_: &str| -> Result<(), String> { Ok(()) };
+            let c = ectl();
+            let out = exec::run_execute(&exec::Exec { plan: &plan, batch: &batch, live: &live, journal: &journal, ctl: &c, progress: &progress, hook: &hook, batch_size: 25, excluded: &excluded });
+            let outcome = out.unwrap_or_else(|e| ExecOutcome::Halted(e));
+            ex(|e| {
+                e.running = false;
+                e.paused = false;
+                e.outcome = Some(outcome);
+            });
+        });
+        exec_view(&app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn pelny_exec_control(cmd: String) {
+    let c = ectl();
+    match cmd.as_str() {
+        "pause" => {
+            c.set(1);
+            ex(|e| e.paused = true);
+        }
+        "resume" => {
+            c.set(0);
+            ex(|e| e.paused = false);
+        }
+        "cancel" => c.set(2),
+        _ => {}
+    }
+}
+
+/// Odpowiedź na pytanie w trakcie (np. miejsce docelowe zajęte): „skip” albo „rename”, dla tego kroku albo dla wszystkich takich. Potem wznów.
+#[tauri::command]
+pub async fn pelny_exec_decide(app: AppHandle, what: String, answer: String, all: bool, step: Option<usize>) -> Result<ExecView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !matches!(answer.as_str(), "skip" | "rename") || what != "kolizja" {
+            return Err("Nieznana odpowiedź".to_string());
+        }
+        let batch = with(&app, |w| w.run.clone().map(|r| r.0).ok_or_else(|| "Brak przebiegu".to_string()))?;
+        let i = if all { usize::MAX } else { step.ok_or("Brak numeru kroku")? };
+        core::Journal::new(&journal_path(&app, &batch)?).append(&core::Rec::Decision { i, what, ans: answer, at: crate::diskops_core::now() })?;
+        ex(|e| e.outcome = None);
+        exec_view(&app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Weryfikacja po wykonaniu: dla każdego kroku żywy egzemplarz istnieje i ma właściwy SHA-256, a oryginał leży w kwarantannie.
+#[tauri::command]
+pub async fn pelny_verify(app: AppHandle) -> Result<ExecView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if exec_running() || backup_running() {
+            return Err("Trwa inna operacja".to_string());
+        }
+        let mounts = connected(&app)?;
+        let (plan, batch) = with(&app, |w| {
+            let b = w.plan.as_ref().ok_or("Brak planu")?;
+            let r = w.run.clone().ok_or("Brak przebiegu")?;
+            Ok((b.plan.clone(), r.0))
+        })?;
+        let live = FsLive { mounts, free: HashMap::new(), cloud: Box::new(|md| crate::geo::cloud_only(md)) };
+        ectl().set(0);
+        let rep = exec::verify_run(&plan, &batch, &live, &core::Journal::new(&journal_path(&app, &batch)?), &ectl());
+        ex(|e| e.verify = Some(rep));
+        exec_view(&app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Cofnij: wszystkie wykonane kroki (`only` puste) albo wybrane. Niczego nie kasuje: nadmiar idzie do kwarantanny cofnięcia.
+#[tauri::command]
+pub async fn pelny_undo(app: AppHandle, only: Option<Vec<usize>>) -> Result<ExecView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if exec_running() || backup_running() {
+            return Err("Trwa inna operacja. Wstrzymaj ją albo poczekaj.".to_string());
+        }
+        let mounts = connected(&app)?;
+        let (plan, batch) = with(&app, |w| {
+            let b = w.plan.as_ref().ok_or("Brak planu")?;
+            let r = w.run.clone().ok_or("Brak przebiegu")?;
+            Ok((b.plan.clone(), r.0))
+        })?;
+        let live = FsLive { mounts, free: HashMap::new(), cloud: Box::new(|md| crate::geo::cloud_only(md)) };
+        ectl().set(0);
+        let set: Option<std::collections::HashSet<usize>> = only.map(|v| v.into_iter().collect());
+        let rep = exec::undo_run(&plan, &batch, &live, &core::Journal::new(&journal_path(&app, &batch)?), &ectl(), set.as_ref())?;
+        ex(|e| {
+            e.undo = Some(rep);
+            e.outcome = None;
+            e.verify = None;
+        });
+        exec_view(&app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
-  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyReport, pelnyReset, pelnySetDirs, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
-  type BookDisk, type BookEvent, type PelnyBackup, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
+  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyReport, pelnyReset, pelnySetDirs, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
+  type BookDisk, type BookEvent, type PelnyBackup, type PelnyExec, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
 } from './api'
 
 /**
@@ -15,7 +15,7 @@ const fmt = (n: number) => Math.round(n).toLocaleString('pl-PL')
 const size = (n: number) => n >= 1e12 ? `${(n / 1e12).toFixed(2).replace('.', ',')} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e11 ? 0 : 1).replace('.', ',')} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1).replace('.', ',')} MB` : `${Math.max(0, Math.round(n / 1e3))} KB`
 const day = (t: number | null) => (t ? new Date(t * 1000).toLocaleDateString('pl-PL') : 'nigdy')
 
-const STAGES: [number, string, string][] = [[1, '1. Dyski', 'które dyski'], [2, '2. Analiza', 'duplikaty i foldery'], [3, '3. Decyzje', 'Twoje wybory'], [4, '4. Plan', 'próba na sucho'], [5, '5. Kopia', 'zapasowa']]
+const STAGES: [number, string, string][] = [[1, '1. Dyski', 'które dyski'], [2, '2. Analiza', 'duplikaty i foldery'], [3, '3. Decyzje', 'Twoje wybory'], [4, '4. Plan', 'próba na sucho'], [5, '5. Kopia', 'zapasowa'], [6, '6. Wykonanie', 'partie, pauza'], [7, '7. Weryfikacja', 'raport, cofnij']]
 const ROLES: [PelnyRole, string][] = [['neutral', 'bez decyzji'], ['good', 'zachowaj (najlepsze miejsce)'], ['collect', 'zbierz do uporządkowanych'], ['exclude', 'wyklucz z planu']]
 
 export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err') => void; onBusy?: (b: boolean) => void }) {
@@ -73,14 +73,14 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   const stepper = (
     <div className="pp-steps" role="navigation" aria-label="Etapy">
       {STAGES.map(([n, t, sub]) => (
-        <button key={n} className={`${stage === n ? 'cur' : ''}${stale(n) ? ' stale' : ''}`} disabled={!!busy || (n > 1 && !view.analysis && n !== stage) || (n === 5 && !view.plan)} aria-current={stage === n ? 'step' : undefined} onClick={() => go(n)}>
+        <button key={n} className={`${stage === n ? 'cur' : ''}${stale(n) ? ' stale' : ''}`} disabled={!!busy || (n > 1 && !view.analysis && n !== stage) || (n >= 5 && !view.plan)} aria-current={stage === n ? 'step' : undefined} onClick={() => go(n)}>
           <b>{t}</b><small>{stale(n) ? 'nieaktualny po zmianie' : reached(n) ? sub : sub}</small>
         </button>
       ))}
     </div>
   )
   const banner = (
-    <div className="verdict ok" role="note"><span style={{ fontSize: 20 }}>✓</span><div>Ta wersja nie rusza ani nie usuwa Twoich zdjęć. Plan jest sprawdzany na papierze i w próbie na sucho (sam odczyt), a jedyne, co zapisuje na dysku, to kopia zapasowa jedynych egzemplarzy w folderze „_FIBO_kopia” na wskazanym dysku (etap 5). Przenoszenie i kwarantanna dojdą w następnym kroku.</div></div>
+    <div className="verdict ok" role="note"><span style={{ fontSize: 20 }}>✓</span><div>Etapy 1-5 niczego nie ruszają: plan jest sprawdzany na papierze i w próbie na sucho (sam odczyt), a jedyne, co zapisują na dysku, to kopia zapasowa jedynych egzemplarzy w folderze „_FIBO_kopia”. Zdjęcia zaczynają się przenosić dopiero w etapie 6, po Twoim wyraźnym potwierdzeniu. Niczego nie kasujemy: oryginały i duplikaty idą do kwarantanny, którą można cofnąć.</div></div>
   )
 
   /* ===== Etap 1: Dyski ===== */
@@ -226,12 +226,14 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
     </>
   )
 
-  const body = !view.analysis && stage > 1 ? stage1 : stage === 1 ? stage1 : stage === 2 ? stage2 : stage === 3 ? stage3 : stage === 4 ? stage4 : <BackupStage view={view} names={names} onErr={setErr} />
+  const body = !view.analysis && stage > 1 ? stage1 : stage === 1 ? stage1 : stage === 2 ? stage2 : stage === 3 ? stage3 : stage === 4 ? stage4 : stage === 5 ? <BackupStage view={view} names={names} onErr={setErr} /> : <ExecStage view={view} stage={stage} onErr={setErr} onReport={showReport} />
   const next = stage === 1
     ? <button className="hook" disabled={!!busy || pick.size === 0 || !!scan} onClick={analyze}>Dalej: analiza</button>
     : stage === 2 ? <button className="hook" disabled={!!busy} onClick={() => go(3)}>Dalej: decyzje</button>
     : stage === 3 ? <button className="hook" disabled={!!busy} onClick={async () => apply(await run('Buduję plan…', pelnyBuild))}>Dalej: zbuduj plan</button>
     : stage === 4 ? <button className="hook" disabled={!!busy || !view.plan} onClick={() => go(5)}>Dalej: kopia zapasowa</button>
+    : stage === 5 ? <button className="hook" disabled={!!busy} onClick={() => go(6)}>Dalej: wykonanie</button>
+    : stage === 6 ? <button className="hook" disabled={!!busy} onClick={() => go(7)}>Dalej: weryfikacja</button>
     : null
 
   return (
@@ -390,6 +392,89 @@ function BackupStage({ view, names, onErr }: { view: PelnyView; names: (id: stri
         <div className="verdict ok" role="status"><span style={{ fontSize: 20 }}>✓</span><div><b>Kopia zapasowa gotowa i sprawdzona ponownie.</b> {fmt(b.done)} plików skopiowanych{b.skipped ? `, ${fmt(b.skipped)} pominiętych (zmienione od analizy albo tylko w chmurze: ich przeniesienie też zostanie pominięte)` : ''}. Przeniesienia i kwarantanna dojdą w następnym kroku.</div></div>
       )}
       {!b?.running && b && !b.ready && b.halted && !out && <p className="muted" style={{ fontSize: 13 }}>Poprzednia próba została wstrzymana: {b.halted}</p>}
+    </>
+  )
+}
+
+/* ===== Etap 6 i 7: wykonanie, weryfikacja, cofanie ===== */
+function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: number; onErr: (e: string) => void; onReport: () => void }) {
+  const [x, setX] = useState<PelnyExec | null>(null)
+  const [sure, setSure] = useState(false)
+  const [all, setAll] = useState(false)
+  const [undoAsk, setUndoAsk] = useState(false)
+  const alive = useRef(true)
+  const refresh = useCallback(async () => { try { const r = await pelnyExecState(); if (alive.current) setX(r) } catch (e) { onErr(String(e)) } }, [onErr])
+  useEffect(() => { alive.current = true; refresh(); return () => { alive.current = false } }, [refresh, view.plan?.version])
+  useEffect(() => { if (!x?.running) return; const t = setInterval(refresh, 1000); return () => clearInterval(t) }, [x?.running, refresh])
+  const pr = x?.progress
+  const pct = pr && pr.total ? Math.round((pr.done * 100) / pr.total) : 0
+  const act = async (f: () => Promise<PelnyExec>) => { try { const r = await f(); setX(r) } catch (e) { onErr(String(e)) } }
+  const out = x?.outcome
+  if (stage === 6) return (
+    <>
+      <div className="head"><div><h1 className="h1">Wykonanie</h1><p className="sub">Plan jest wykonywany partiami. Przed KAŻDYM krokiem program sprawdza, że plik się nie zmienił, a przed każdym duplikatem, że kopia, która zostaje, istnieje i ma tę samą zawartość (SHA-256 liczone na bieżąco).</p></div></div>
+      <div className="verdict warn" role="note"><span style={{ fontSize: 22 }}>!</span><div>
+        <b>Co się stanie po starcie:</b> jedyne egzemplarze z folderów zbiorczych zostaną przeniesione do uporządkowanych folderów, a ich oryginały oraz zbędne duplikaty trafią do folderu „_FIBO_do_usuniecia” na swoim dysku. <b>Nic nie jest kasowane</b>, a całość można cofnąć w etapie 7. Zdjęcia z biblioteki FIBO są na razie pomijane.</div></div>
+      {x?.whyNot && !x.running && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{x.whyNot}</div></div>}
+      <div className="sec">
+        {!x?.running && x?.canStart && <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10 }}><input type="checkbox" checked={sure} onChange={(e) => setSure(e.target.checked)} /> Rozumiem: pliki zostaną przeniesione, a oryginały odłożone do kwarantanny (z możliwością cofnięcia).</label>}
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {!x?.running && <button className="hook" disabled={!x?.canStart || !sure} onClick={() => act(pelnyExecStart)}>{x && x.done + x.skipped > 0 && !x.finished ? 'Wznów wykonanie' : 'Zacznij wykonanie'}</button>}
+          {x?.running && <button onClick={async () => { await pelnyExecControl(x.paused ? 'resume' : 'pause'); refresh() }}>{x.paused ? 'Wznów' : 'Wstrzymaj'}</button>}
+          {x?.running && <button className="danger" onClick={async () => { await pelnyExecControl('cancel'); refresh() }}>Przerwij</button>}
+        </div>
+        {x?.running && pr && (
+          <div role="status" style={{ marginTop: 10 }}>
+            <b>{x.paused ? 'Wstrzymano (dokończy bieżący krok)' : 'Wykonuję'}</b> <span className="muted">· krok {fmt(pr.done)} z {fmt(pr.total)} · partia {pr.batch + 1}</span>
+            <div className="comet-track" style={{ height: 8, margin: '8px 0' }}><div className={`comet${x.paused ? ' pd-halted' : ''}`} style={{ width: `${pct}%` }} /></div>
+            {pr.current && <p className="muted mono scan-path" style={{ fontSize: 12, margin: 0 }}><bdi>{pr.current}</bdi></p>}
+          </div>
+        )}
+      </div>
+      {x?.decision && !x.running && (
+        <div className="sec" role="alert" style={{ borderColor: 'var(--warn)' }}>
+          <b>Program pyta:</b> {x.decision.detail}
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '8px 0' }}><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> Tak samo dla wszystkich takich przypadków</label>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <button className="hook" onClick={() => act(() => pelnyExecDecide(x.decision!.what, 'rename', all, x.decision!.step))}>Zapisz pod nową nazwą</button>
+            <button onClick={() => act(() => pelnyExecDecide(x.decision!.what, 'skip', all, x.decision!.step))}>Pomiń ten plik</button>
+          </div>
+          <p className="muted" style={{ fontSize: 13, margin: '8px 0 0' }}>Po odpowiedzi kliknij „Wznów wykonanie”. Istniejący plik w miejscu docelowym nigdy nie jest nadpisywany.</p>
+        </div>
+      )}
+      {!x?.running && out?.kind === 'Halted' && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div><b>Wstrzymano (nic nie zostało utracone):</b> {out.value}</div></div>}
+      {!x?.running && out?.kind === 'Cancelled' && <div className="verdict warn" role="status"><span style={{ fontSize: 22 }}>!</span><div>Przerwano. Wykonane kroki zostają, „Wznów wykonanie” dokończy od miejsca przerwania.</div></div>}
+      {!x?.running && x?.finished && (
+        <div className="verdict ok" role="status"><span style={{ fontSize: 20 }}>✓</span><div><b>Wykonanie zakończone:</b> {fmt(x.done)} kroków, {fmt(x.skipped)} pominiętych. Przejdź do weryfikacji.</div></div>
+      )}
+      {x && x.skipReasons.length > 0 && <div className="sec"><b>Pominięte kroki</b><ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>{x.skipReasons.map(([w, n]) => <li key={w}>{fmt(n)}: {w}</li>)}</ul></div>}
+    </>
+  )
+  return (
+    <>
+      <div className="head"><div><h1 className="h1">Weryfikacja i raport</h1><p className="sub">Sprawdzam, że każdy wykonany krok ma żywy egzemplarz o właściwym SHA-256, a oryginały leżą w kwarantannie. Stąd można też cofnąć porządki.</p></div></div>
+      <div className="sec">
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button className="hook" disabled={!x || x.running || x.done === 0} onClick={() => act(pelnyVerify)}>Sprawdź wynik (SHA-256)</button>
+          <button onClick={onReport}>Raport tekstowy</button>
+          {!undoAsk && <button disabled={!x || x.running || x.done === 0} onClick={() => setUndoAsk(true)}>Cofnij porządki</button>}
+          {undoAsk && <><span className="muted" style={{ fontSize: 13 }}>Oryginały wrócą na dawne miejsca; nowe egzemplarze trafią do kwarantanny cofnięcia (nic nie jest kasowane).</span><button className="danger" onClick={async () => { setUndoAsk(false); await act(() => pelnyUndo(null)) }}>Tak, cofnij wszystko</button><button onClick={() => setUndoAsk(false)}>Nie</button></>}
+        </div>
+        {x && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>Wykonane kroki: {fmt(x.done)}, pominięte: {fmt(x.skipped)}, cofnięte: {fmt(x.undone)} z {fmt(x.total)}.</p>}
+      </div>
+      {x?.verify && (
+        <div className={`verdict ${x.verify.problems.length ? 'warn' : 'ok'}`} role="status"><span style={{ fontSize: 22 }}>{x.verify.problems.length ? '!' : '✓'}</span><div>
+          <b>Sprawdzono {fmt(x.verify.checked)} kroków, w porządku {fmt(x.verify.ok)}.</b>
+          {x.verify.problems.length > 0 && <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>{x.verify.problems.slice(0, 30).map((p, i) => <li key={i}>{p}</li>)}</ul>}
+        </div></div>
+      )}
+      {x?.undo && (
+        <div className={`verdict ${x.undo.problems.length ? 'warn' : 'ok'}`} role="status"><span style={{ fontSize: 22 }}>{x.undo.problems.length ? '!' : '✓'}</span><div>
+          <b>Cofnięto {fmt(x.undo.restored)} kroków.</b>
+          {x.undo.problems.length > 0 && <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>{x.undo.problems.slice(0, 30).map((p, i) => <li key={i}>{p}</li>)}</ul>}
+        </div></div>
+      )}
+      <p className="muted" style={{ fontSize: 13 }}>Foldery „_FIBO_do_usuniecia” (kwarantanna) i „_FIBO_kopia” (kopie zapasowe) FIBO sam nigdy nie czyści. Kiedy będziesz pewien porządków, opróżnisz kwarantannę w zakładce „Porządki” (kasuje tylko po zgodnej sumie SHA-256 z kopią).</p>
     </>
   )
 }

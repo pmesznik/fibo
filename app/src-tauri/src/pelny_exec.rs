@@ -240,3 +240,557 @@ pub fn backup_ready(st: &JournalState, plan: &Plan) -> bool {
     }
     st.backup_verified && plan.backup.files.iter().all(|k| matches!(st.backup.get(k), Some(BackupState::Done) | Some(BackupState::Skip(_))))
 }
+
+/* ===================================================================================================
+   Etap D: wykonanie planu partiami (przenoszenie, kwarantanna duplikatów), cofanie i weryfikacja.
+   Nic nigdy nie jest kasowane: oryginał po przeniesieniu i duplikat idą do kwarantanny `_FIBO_do_usuniecia/<partia>/…` na swoim dysku.
+   Przed KAŻDYM krokiem sprawdzamy plik (niezmieniony od analizy), a przed każdym duplikatem kopię, która zostaje (istnieje, ma tę samą zawartość
+   pełnego SHA-256 liczonego teraz, nie jest tym samym plikiem co duplikat, nie jest zaślepką z chmury).
+   =================================================================================================== */
+
+use std::collections::HashSet;
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecProgress {
+    /// preflight, run
+    pub phase: String,
+    pub done: u64,
+    pub total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current: String,
+    pub batch: u64,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+pub enum ExecOutcome {
+    Finished { done: u64, skipped: u64, renamed: u64 },
+    /// Wstrzymane bez błędu (dysk odłączony, brak miejsca, brak kopii zapasowej): można wznowić.
+    Halted(String),
+    Cancelled,
+    /// Program pyta, co zrobić (np. miejsce docelowe zajęte). Po odpowiedzi (`Rec::Decision`) wznawiamy.
+    Decision { step: usize, what: String, detail: String },
+}
+
+pub struct Exec<'a> {
+    pub plan: &'a Plan,
+    pub batch: &'a str,
+    pub live: &'a dyn Live,
+    pub journal: &'a Journal,
+    pub ctl: &'a Ctl,
+    pub progress: &'a dyn Fn(&ExecProgress),
+    pub hook: &'a dyn Fn(&str) -> Result<(), String>,
+    /// Ile kroków w partii (po każdej partii wpis w dzienniku i punkt zatrzymania).
+    pub batch_size: usize,
+    /// Kroki, których nie ruszamy, z powodem (np. zdjęcie jest w bibliotece FIBO: osobny etap synchronizacji biblioteki).
+    pub excluded: &'a HashMap<usize, String>,
+}
+
+enum Flow {
+    Next,
+    Stop(ExecOutcome),
+}
+
+fn qpath(mount: &Path, batch: &str, rel: &str) -> PathBuf {
+    abs(mount, &format!("{QDIR}/{batch}/{rel}"))
+}
+
+fn unique_free(p: &Path) -> PathBuf {
+    if !case_exists(p) {
+        return p.to_path_buf();
+    }
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+        _ => (name.clone(), String::new()),
+    };
+    let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let mut n = 2;
+    loop {
+        let c = dir.join(format!("{stem} ({n}){ext}"));
+        if !case_exists(&c) {
+            return c;
+        }
+        n += 1;
+    }
+}
+
+fn unchanged(p: &Path, pre: &Pre) -> bool {
+    fs::metadata(p).map_or(false, |m| {
+        let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        m.is_file() && m.len() == pre.size && mt == pre.mtime
+    })
+}
+
+fn sha_is(p: &Path, want: &str, ctl: &Ctl) -> bool {
+    fs::metadata(p).map_or(false, |m| m.is_file()) && hash_file(p, ctl, |_| {}).map_or(false, |h| h == want)
+}
+
+/// Odpowiedź użytkownika na pytanie w trakcie: dla tego kroku albo dla wszystkich takich (numer kroku usize::MAX).
+pub fn decision_for(j: &Journal, i: usize, what: &str) -> Option<String> {
+    let (mut specific, mut global) = (None, None);
+    for r in j.read() {
+        if let Rec::Decision { i: ix, what: w, ans, .. } = r {
+            if w == what {
+                if ix == i {
+                    specific = Some(ans);
+                } else if ix == usize::MAX {
+                    global = Some(ans);
+                }
+            }
+        }
+    }
+    specific.or(global)
+}
+
+/// Gdzie jest teraz kopia, która ma zostać: jeśli to cel przenosin, to dopiero po jego wykonaniu; pominięte przenosiny zostawiają plik w starym miejscu.
+fn resolve_witness(plan: &Plan, st: &JournalState, w: &Key) -> Option<Key> {
+    match plan.steps.iter().find(|s| s.kind == StepKind::Move && s.dst.as_ref() == Some(w)) {
+        None => Some(w.clone()),
+        Some(mv) => match st.steps.get(&mv.i) {
+            Some(StepState::Done) => Some(w.clone()),
+            Some(StepState::Skip(_)) => Some(mv.src.clone()),
+            _ => None,
+        },
+    }
+}
+
+pub fn run_execute(e: &Exec) -> Result<ExecOutcome, String> {
+    let st0 = e.journal.state();
+    if !backup_ready(&st0, e.plan) {
+        return Ok(ExecOutcome::Halted("Najpierw trzeba zrobić i sprawdzić kopię zapasową.".into()));
+    }
+    let mut plan = st0.plan.clone().unwrap_or_else(|| e.plan.clone());
+    let started = st0.steps.values().any(|s| matches!(s, StepState::Intent | StepState::Copied | StepState::Done));
+    let halt = |why: String| -> Result<ExecOutcome, String> {
+        let _ = e.journal.append(&Rec::Halt { why: why.clone(), at: now() });
+        Ok(ExecOutcome::Halted(why))
+    };
+    for id in &plan.idents {
+        match e.live.mount(&id.id) {
+            None => return halt(format!("Dysk „{}” jest niedostępny. Podłącz go i wznów.", id.id)),
+            Some(m) => {
+                if !verify_ident(&m, id, e.ctl, !started) {
+                    return halt(format!("Dysk „{}” wygląda na inny niż przy analizie. Nic nie zostało ruszone.", id.id));
+                }
+            }
+        }
+    }
+    let total = plan.steps.len() as u64;
+    let bytes_total: u64 = plan.steps.iter().filter(|s| s.kind == StepKind::Move).map(|s| s.pre.size).sum();
+    let mut prog = ExecProgress { phase: "run".into(), total, bytes_total, ..Default::default() };
+    let (mut done, mut skipped, mut renamed) = (0u64, 0u64, 0u64);
+    let mut in_batch = 0usize;
+    let mut idx = 0usize;
+    while idx < plan.steps.len() {
+        let step = plan.steps[idx].clone();
+        idx += 1;
+        let st = e.journal.state();
+        let prev = st.steps.get(&step.i).cloned();
+        if matches!(prev, Some(StepState::Done) | Some(StepState::Skip(_))) {
+            prog.done += 1;
+            continue;
+        }
+        // Pauza (czekamy na kroku granicznym) i przerwanie.
+        while e.ctl.get() == 1 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        if e.ctl.get() == 2 {
+            let _ = e.journal.append(&Rec::Halt { why: "przerwano".into(), at: now() });
+            return Ok(ExecOutcome::Cancelled);
+        }
+        prog.current = step.src.rel.clone();
+        prog.batch = (in_batch / e.batch_size.max(1)) as u64;
+        (e.progress)(&prog);
+        let skip = |why: &str| -> Result<Flow, String> {
+            e.journal.append(&Rec::Step { i: step.i, st: StepState::Skip(why.into()), at: now() })?;
+            Ok(Flow::Next)
+        };
+        let flow = if let Some(why) = e.excluded.get(&step.i) {
+            skip(why)?
+        } else if step.kind == StepKind::Move && matches!(st.backup.get(&step.src), Some(BackupState::Skip(_))) {
+            skip("kopia zapasowa tego pliku została pominięta")?
+        } else {
+            match step.kind {
+                StepKind::Move => do_move(e, &mut plan, &step, prev, &st, &skip)?,
+                StepKind::Dup => do_dup(e, &plan, &step, prev, &st, &skip)?,
+            }
+        };
+        match flow {
+            Flow::Stop(o) => return Ok(o),
+            Flow::Next => {}
+        }
+        let after = e.journal.state();
+        match after.steps.get(&step.i) {
+            Some(StepState::Done) => {
+                done += 1;
+                if step.kind == StepKind::Move {
+                    prog.bytes_done += step.pre.size;
+                }
+            }
+            Some(StepState::Skip(_)) => skipped += 1,
+            _ => {}
+        }
+        if plan.steps[idx - 1].dst != step.dst {
+            renamed += 1;
+        }
+        prog.done += 1;
+        in_batch += 1;
+        if in_batch % e.batch_size.max(1) == 0 {
+            e.journal.append(&Rec::BatchDone { n: in_batch, at: now() })?;
+            (e.hook)("batch_done")?;
+        }
+    }
+    e.journal.append(&Rec::Finished { at: now() })?;
+    prog.phase = "done".into();
+    (e.progress)(&prog);
+    Ok(ExecOutcome::Finished { done, skipped, renamed })
+}
+
+fn do_move(e: &Exec, plan: &mut Plan, step: &Step, prev: Option<StepState>, st: &JournalState, skip: &dyn Fn(&str) -> Result<Flow, String>) -> Result<Flow, String> {
+    let _ = st;
+    let dst0 = step.dst.clone().ok_or("krok bez celu")?;
+    let (Some(sm), Some(dm)) = (e.live.mount(&step.src.disk), e.live.mount(&dst0.disk)) else {
+        return Ok(Flow::Stop(ExecOutcome::Halted("Dysk niedostępny. Podłącz go i wznów.".into())));
+    };
+    let same = step.src.disk == dst0.disk;
+    let sp = abs(&sm, &step.src.rel);
+    let mut dp = abs(&dm, &dst0.rel);
+    let qp = qpath(&sm, e.batch, &step.src.rel);
+    let pre = &step.pre;
+    // Wznowienie: dziennik mówi, co MIAŁO się dziać, dysk mówi, co się stało.
+    if let Some(p @ (StepState::Intent | StepState::Copied)) = &prev {
+        let obs = Observed { src_exists: sp.is_file(), dst_exists_ok: sha_is(&dp, &pre.sha, e.ctl), q_exists: qp.exists(), same_disk: same };
+        match reconcile_move(p, &obs) {
+            Resume::Done => {
+                e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
+                return Ok(Flow::Next);
+            }
+            Resume::FinishCross => return finish_cross(e, step, &sp, &dp, &qp, skip),
+            Resume::Redo => {}
+        }
+    }
+    if !sp.is_file() {
+        return skip("pliku już nie ma");
+    }
+    if e.live.cloud_only(&sp) {
+        return skip("plik tylko w chmurze");
+    }
+    if !unchanged(&sp, pre) {
+        return skip("plik zmieniony od analizy");
+    }
+    // Miejsce docelowe zajęte (także inną wielkością liter).
+    if case_exists(&dp) {
+        let identical = dp.is_file() && !e.live.same_file(&sp, &dp) && sha_is(&dp, &pre.sha, e.ctl);
+        if identical {
+            // Ta sama treść już leży w celu (np. po poprzednim, przerwanym przebiegu): oryginał to teraz duplikat, idzie do kwarantanny.
+            e.journal.append(&Rec::Step { i: step.i, st: StepState::Copied, at: now() })?;
+            return finish_cross(e, step, &sp, &dp, &qp, skip);
+        }
+        match decision_for(e.journal, step.i, "kolizja").as_deref() {
+            Some("skip") => return skip("miejsce docelowe zajęte"),
+            Some("rename") => {
+                dp = unique_free(&dp);
+                let rel = dp.strip_prefix(&dm).map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/")).unwrap_or_default();
+                let newk = Key { disk: dst0.disk.clone(), rel };
+                // Zmiana nazwy w planie: kroki, które opierają się na tym miejscu jako kopii, dostają nowe.
+                for s in plan.steps.iter_mut() {
+                    if s.i == step.i {
+                        s.dst = Some(newk.clone());
+                    }
+                    if s.wit.as_ref() == Some(&dst0) {
+                        s.wit = Some(newk.clone());
+                    }
+                }
+                plan.version += 1;
+                e.journal.append(&Rec::Amend { plan: plan.clone(), at: now() })?;
+                e.journal.append(&Rec::Decision { i: step.i, what: "kolizja".into(), ans: "rename".into(), at: now() })?;
+            }
+            _ => {
+                let _ = e.journal.append(&Rec::Halt { why: "czeka na decyzję".into(), at: now() });
+                return Ok(Flow::Stop(ExecOutcome::Decision {
+                    step: step.i,
+                    what: "kolizja".into(),
+                    detail: format!("Miejsce „{}” jest już zajęte. Co zrobić z plikiem „{}”: pominąć go czy zapisać pod nową nazwą?", dst0.rel, step.src.rel),
+                }));
+            }
+        }
+    }
+    let dst_now = plan.steps.iter().find(|s| s.i == step.i).and_then(|s| s.dst.clone()).unwrap_or(dst0.clone());
+    let step = &Step { dst: Some(dst_now), ..step.clone() };
+    (e.hook)("before_intent")?;
+    e.journal.append(&Rec::Step { i: step.i, st: StepState::Intent, at: now() })?;
+    (e.hook)("after_intent")?;
+    if let Some(d) = dp.parent() {
+        fs::create_dir_all(d).map_err(|x| x.to_string())?;
+    }
+    if same {
+        fs::rename(&sp, &dp).map_err(|x| format!("przeniesienie „{}”: {x}", step.src.rel))?;
+        (e.hook)("after_rename")?;
+        e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
+        return Ok(Flow::Next);
+    }
+    if let Some(free) = e.live.free(&dst0.disk) {
+        if free < ((pre.size as f64) * SPACE_MARGIN) as u64 {
+            let _ = e.journal.append(&Rec::Halt { why: "brak miejsca".into(), at: now() });
+            return Ok(Flow::Stop(ExecOutcome::Halted(format!("Za mało miejsca na dysku docelowym dla „{}”. Zwolnij miejsce i wznów.", step.src.rel))));
+        }
+    }
+    match copy_verified(&sp, &dp, e.ctl, |_, _| {}) {
+        Ok(sha) if sha == pre.sha => {}
+        Ok(_) => {
+            let _ = fs::remove_file(&dp);
+            return skip("zawartość inna niż przy analizie");
+        }
+        Err(x) if x == "przerwano" => {
+            let _ = e.journal.append(&Rec::Halt { why: "przerwano".into(), at: now() });
+            return Ok(Flow::Stop(ExecOutcome::Cancelled));
+        }
+        Err(x) if x.contains("zmieniony w trakcie") => return skip("plik zmieniony w trakcie kopiowania"),
+        Err(x) => return Ok(Flow::Stop(ExecOutcome::Halted(format!("Kopiowanie „{}” zatrzymane: {x}. Sprawdź dyski i wznów.", step.src.rel)))),
+    }
+    (e.hook)("after_copy")?;
+    e.journal.append(&Rec::Step { i: step.i, st: StepState::Copied, at: now() })?;
+    (e.hook)("after_copied_record")?;
+    finish_cross(e, step, &sp, &dp, &qp, skip)
+}
+
+/// Po skopiowaniu: kopia docelowa musi mieć właściwą sumę, a źródło nie może się zmienić; dopiero wtedy oryginał idzie do kwarantanny.
+fn finish_cross(e: &Exec, step: &Step, sp: &Path, dp: &Path, qp: &Path, skip: &dyn Fn(&str) -> Result<Flow, String>) -> Result<Flow, String> {
+    let pre = &step.pre;
+    if !sha_is(dp, &pre.sha, e.ctl) {
+        return skip("kopia docelowa nie zgadza się z oryginałem");
+    }
+    if !sp.is_file() {
+        e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
+        return Ok(Flow::Next);
+    }
+    if !unchanged(sp, pre) {
+        return skip("źródło zmienione po kopiowaniu, zostaje na miejscu");
+    }
+    (e.hook)("before_quarantine")?;
+    let q = unique_free(qp);
+    if let Some(d) = q.parent() {
+        fs::create_dir_all(d).map_err(|x| x.to_string())?;
+    }
+    fs::rename(sp, &q).map_err(|x| format!("kwarantanna „{}”: {x}", step.src.rel))?;
+    (e.hook)("after_quarantine")?;
+    e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
+    Ok(Flow::Next)
+}
+
+fn do_dup(e: &Exec, plan: &Plan, step: &Step, prev: Option<StepState>, st: &JournalState, skip: &dyn Fn(&str) -> Result<Flow, String>) -> Result<Flow, String> {
+    let w = step.wit.clone().ok_or("krok bez kopii, która zostaje")?;
+    let Some(sm) = e.live.mount(&step.src.disk) else { return Ok(Flow::Stop(ExecOutcome::Halted("Dysk niedostępny. Podłącz go i wznów.".into()))) };
+    let sp = abs(&sm, &step.src.rel);
+    let qp = qpath(&sm, e.batch, &step.src.rel);
+    let pre = &step.pre;
+    if let Some(p @ (StepState::Intent | StepState::Copied)) = &prev {
+        let obs = Observed { src_exists: sp.is_file(), dst_exists_ok: false, q_exists: qp.exists(), same_disk: true };
+        if reconcile_dup(p, &obs) == Resume::Done {
+            e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
+            return Ok(Flow::Next);
+        }
+    }
+    if !sp.is_file() {
+        return skip("pliku już nie ma");
+    }
+    if !unchanged(&sp, pre) {
+        return skip("plik zmieniony od analizy");
+    }
+    // STRAŻNIK OSTATNIEJ KOPII, przed KAŻDYM duplikatem.
+    let Some(wk) = resolve_witness(plan, st, &w) else { return skip("kopia, która miała zostać, nie jest jeszcze na swoim miejscu") };
+    if is_special(&wk.rel) {
+        return skip("kopia leży w kwarantannie lub kopii zapasowej: to nie jest kopia");
+    }
+    let Some(wm) = e.live.mount(&wk.disk) else { return Ok(Flow::Stop(ExecOutcome::Halted("Dysk z kopią jest niedostępny. Podłącz go i wznów.".into()))) };
+    let wp = abs(&wm, &wk.rel);
+    if !wp.is_file() {
+        return skip("kopia, która miała zostać, nie istnieje");
+    }
+    if e.live.cloud_only(&wp) {
+        return skip("kopia jest tylko w chmurze: to nie jest kopia");
+    }
+    if e.live.same_file(&sp, &wp) {
+        return skip("to ten sam plik (dowiązanie), nie druga kopia");
+    }
+    if !sha_is(&wp, &pre.sha, e.ctl) {
+        return skip("kopia ma inną zawartość niż przy analizie");
+    }
+    (e.hook)("before_intent")?;
+    e.journal.append(&Rec::Step { i: step.i, st: StepState::Intent, at: now() })?;
+    (e.hook)("after_intent")?;
+    let q = unique_free(&qp);
+    if let Some(d) = q.parent() {
+        fs::create_dir_all(d).map_err(|x| x.to_string())?;
+    }
+    fs::rename(&sp, &q).map_err(|x| format!("kwarantanna „{}”: {x}", step.src.rel))?;
+    (e.hook)("after_quarantine")?;
+    e.journal.append(&Rec::Step { i: step.i, st: StepState::Done, at: now() })?;
+    Ok(Flow::Next)
+}
+
+/* ===== Cofanie ===== */
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoReport {
+    pub restored: u64,
+    /// Co się nie udało albo wymaga uwagi (plik zmieniony po porządkach, miejsce zajęte): nic nie jest kasowane.
+    pub problems: Vec<String>,
+}
+
+/// Cofa wykonane kroki w odwrotnej kolejności (wszystkie albo wybrane). NIGDY niczego nie kasuje: nadmiar trafia do kwarantanny cofnięcia.
+pub fn undo_run(plan: &Plan, batch: &str, live: &dyn Live, journal: &Journal, ctl: &Ctl, only: Option<&HashSet<usize>>) -> Result<UndoReport, String> {
+    let st = journal.state();
+    let plan = st.plan.clone().unwrap_or_else(|| plan.clone());
+    let mut rep = UndoReport::default();
+    for step in plan.steps.iter().rev() {
+        if st.steps.get(&step.i) != Some(&StepState::Done) {
+            continue;
+        }
+        if only.map_or(false, |o| !o.contains(&step.i)) {
+            continue;
+        }
+        let Some(sm) = live.mount(&step.src.disk) else {
+            rep.problems.push(format!("Dysk „{}” niedostępny: krok {} nie cofnięty.", step.src.disk, step.i + 1));
+            continue;
+        };
+        let sp = abs(&sm, &step.src.rel);
+        let q = qpath(&sm, batch, &step.src.rel);
+        // Oryginał (albo duplikat) w kwarantannie; kwarantanna mogła dostać nazwę z numerem, więc szukamy pierwszej istniejącej.
+        let qfile = if q.is_file() { Some(q.clone()) } else { (2..10).map(|n| numbered(&q, n)).find(|c| c.is_file()) };
+        match step.kind {
+            StepKind::Dup => {
+                let Some(qf) = qfile else {
+                    rep.problems.push(format!("„{}” już nie ma w kwarantannie.", step.src.rel));
+                    continue;
+                };
+                let mut tgt = sp.clone();
+                if case_exists(&tgt) {
+                    rep.problems.push(format!("„{}”: miejsce zajęte, odtwarzam jako „.odtworzony”.", step.src.rel));
+                    tgt = PathBuf::from(format!("{}.odtworzony", sp.display()));
+                }
+                if let Some(d) = tgt.parent() {
+                    fs::create_dir_all(d).map_err(|x| x.to_string())?;
+                }
+                fs::rename(&qf, &tgt).map_err(|x| x.to_string())?;
+                journal.append(&Rec::Step { i: step.i, st: StepState::Undone, at: now() })?;
+                rep.restored += 1;
+            }
+            StepKind::Move => {
+                let d = step.dst.clone().ok_or("krok bez celu")?;
+                let Some(dm) = live.mount(&d.disk) else {
+                    rep.problems.push(format!("Dysk „{}” niedostępny: krok {} nie cofnięty.", d.disk, step.i + 1));
+                    continue;
+                };
+                let dp = abs(&dm, &d.rel);
+                let dst_ok = sha_is(&dp, &step.pre.sha, ctl);
+                if step.src.disk == d.disk {
+                    if !dst_ok {
+                        rep.problems.push(format!("„{}”: plik zmieniony po porządkach albo zniknął, zostaje tam, gdzie jest.", d.rel));
+                        continue;
+                    }
+                    if case_exists(&sp) {
+                        rep.problems.push(format!("„{}”: dawne miejsce jest zajęte, plik zostaje w nowym.", step.src.rel));
+                        continue;
+                    }
+                    if let Some(p) = sp.parent() {
+                        fs::create_dir_all(p).map_err(|x| x.to_string())?;
+                    }
+                    fs::rename(&dp, &sp).map_err(|x| x.to_string())?;
+                } else {
+                    let Some(qf) = qfile else {
+                        rep.problems.push(format!("Oryginału „{}” już nie ma w kwarantannie: nie cofam, nowy plik zostaje.", step.src.rel));
+                        continue;
+                    };
+                    let mut tgt = sp.clone();
+                    if case_exists(&tgt) {
+                        rep.problems.push(format!("„{}”: dawne miejsce jest zajęte, odtwarzam jako „.odtworzony”.", step.src.rel));
+                        tgt = PathBuf::from(format!("{}.odtworzony", sp.display()));
+                    }
+                    if let Some(p) = tgt.parent() {
+                        fs::create_dir_all(p).map_err(|x| x.to_string())?;
+                    }
+                    fs::rename(&qf, &tgt).map_err(|x| x.to_string())?;
+                    if dst_ok {
+                        // Nowy egzemplarz idzie do kwarantanny cofnięcia (nie kasujemy).
+                        let dq = unique_free(&qpath(&dm, &format!("{batch}_cofniecie"), &d.rel));
+                        if let Some(p) = dq.parent() {
+                            fs::create_dir_all(p).map_err(|x| x.to_string())?;
+                        }
+                        fs::rename(&dp, &dq).map_err(|x| x.to_string())?;
+                    } else {
+                        rep.problems.push(format!("„{}”: nowy plik zmieniony po porządkach, zostaje obok przywróconego oryginału.", d.rel));
+                    }
+                }
+                journal.append(&Rec::Step { i: step.i, st: StepState::Undone, at: now() })?;
+                rep.restored += 1;
+            }
+        }
+    }
+    Ok(rep)
+}
+
+fn numbered(q: &Path, n: usize) -> PathBuf {
+    let name = q.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+        _ => (name.clone(), String::new()),
+    };
+    q.with_file_name(format!("{stem} ({n}){ext}"))
+}
+
+/* ===== Weryfikacja końcowa ===== */
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyReport {
+    pub checked: u64,
+    pub ok: u64,
+    pub problems: Vec<String>,
+}
+
+/// Po wykonaniu: dla każdego wykonanego kroku sprawdza, że żywy egzemplarz istnieje i ma właściwy SHA-256 (nowe miejsce albo kopia, która została),
+/// a oryginał/duplikat leży w kwarantannie. Każdy problem jest wymieniony z nazwy.
+pub fn verify_run(plan: &Plan, batch: &str, live: &dyn Live, journal: &Journal, ctl: &Ctl) -> VerifyReport {
+    let st = journal.state();
+    let plan = st.plan.clone().unwrap_or_else(|| plan.clone());
+    let mut r = VerifyReport::default();
+    for step in &plan.steps {
+        if st.steps.get(&step.i) != Some(&StepState::Done) {
+            continue;
+        }
+        r.checked += 1;
+        let live_key = match step.kind {
+            StepKind::Move => step.dst.clone(),
+            StepKind::Dup => step.wit.as_ref().and_then(|w| resolve_witness(&plan, &st, w)),
+        };
+        let Some(k) = live_key else {
+            r.problems.push(format!("krok {}: brak miejsca żywego egzemplarza", step.i + 1));
+            continue;
+        };
+        let Some(m) = live.mount(&k.disk) else {
+            r.problems.push(format!("„{}”: dysk niedostępny, nie da się sprawdzić", k.rel));
+            continue;
+        };
+        if !sha_is(&abs(&m, &k.rel), &step.pre.sha, ctl) {
+            r.problems.push(format!("„{}”: brak żywego egzemplarza o właściwej zawartości", k.rel));
+            continue;
+        }
+        let same_disk_move = step.kind == StepKind::Move && step.dst.as_ref().map_or(false, |d| d.disk == step.src.disk);
+        if !same_disk_move {
+            if let Some(sm) = live.mount(&step.src.disk) {
+                let q = qpath(&sm, batch, &step.src.rel);
+                if !(q.is_file() || (2..10).any(|n| numbered(&q, n).is_file())) {
+                    r.problems.push(format!("„{}”: nie ma jej w kwarantannie (a krok jest zapisany jako wykonany)", step.src.rel));
+                    continue;
+                }
+            }
+        }
+        r.ok += 1;
+    }
+    r
+}
