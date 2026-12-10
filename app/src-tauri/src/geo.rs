@@ -102,12 +102,12 @@ fn result(s: &State) -> Option<GeoResult> {
 
 /// Plik tylko w chmurze (placeholder pCloud, OneDrive, Dropbox): odczyt nagłówka pobrałby go, więc go pomijamy.
 #[cfg(windows)]
-fn cloud_only(md: &std::fs::Metadata) -> bool {
+pub(crate) fn cloud_only(md: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     md.file_attributes() & (0x0040_0000 | 0x0004_0000 | 0x0000_1000) != 0
 }
 #[cfg(not(windows))]
-fn cloud_only(_md: &std::fs::Metadata) -> bool {
+pub(crate) fn cloud_only(_md: &std::fs::Metadata) -> bool {
     false
 }
 

@@ -115,6 +115,10 @@ pub trait Env {
     }
     /// Trwały zapis kroku (plan, plik skopiowany i zweryfikowany, wynik operacji).
     fn checkpoint(&self, _rec: serde_json::Value) {}
+    /// Strażnik ostatniej kopii (Księga dysków): sprawdzenia wykonywane tuż przed prawdziwym startem, nie przy samym planie, bo czytają pliki.
+    fn guard_ops(&self, _ops: &[Op]) -> Vec<Check> {
+        Vec::new()
+    }
 }
 
 pub fn now() -> i64 {
@@ -561,6 +565,13 @@ pub fn run(env: &dyn Env, ctl: &Ctl, ops: &[Op], opt: &Options) -> Result<Report
     if let Some(c) = checks.iter().find(|c| c.level == "err") {
         jlog(env, serde_json::json!({"op": "odmowa", "powod": c.title, "tekst": c.text}));
         return Err(format!("{}: {}", c.title, c.text));
+    }
+    if !opt.dry_run {
+        let pend: Vec<Op> = pending.clone();
+        if let Some(c) = env.guard_ops(&pend).into_iter().find(|c| c.level == "err") {
+            jlog(env, serde_json::json!({"op": "odmowa", "powod": c.title, "tekst": c.text}));
+            return Err(format!("{}: {}", c.title, c.text));
+        }
     }
     jlog(env, serde_json::json!({"op": if resumed { "wznowienie" } else { "start" }, "ilosc": ops.len(), "tryb_probny": opt.dry_run}));
     let sizes: Vec<(u64, u64)> = ops

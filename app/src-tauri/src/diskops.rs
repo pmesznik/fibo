@@ -122,7 +122,7 @@ pub struct DriveInfo {
 }
 
 /// Informacje o dyskach bez kodu `unsafe` (zasada projektu: unsafe tylko w secure.rs): rozmiary przez fs2, rodzaj dysku przez sysinfo.
-mod sys {
+pub(crate) mod sys {
     use super::DriveKind;
     use std::path::Path;
 
@@ -143,6 +143,25 @@ mod sys {
     }
     pub fn space(root: &Path) -> Option<(u64, u64)> {
         Some((fs2::total_space(root).ok()?, fs2::available_space(root).ok()?))
+    }
+    /// Numer seryjny woluminu („1A2B-3C4D”), niezależny od litery dysku. Bez unsafe: odczyt z polecenia systemowego `vol`
+    /// (szukamy wzorca XXXX-XXXX, więc język systemu nie ma znaczenia). Brak numeru (np. niektóre dyski sieciowe) to None.
+    #[cfg(windows)]
+    pub fn serial(root: &str) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd").args(["/C", "vol", root.trim_end_matches(['\\', '/'])]).creation_flags(0x0800_0000).output().ok()?;
+        let t = String::from_utf8_lossy(&out.stdout).to_string();
+        t.split_whitespace().find(|w| w.len() == 9 && w.as_bytes()[4] == b'-' && w.chars().enumerate().all(|(i, c)| i == 4 || c.is_ascii_hexdigit())).map(|w| w.to_uppercase())
+    }
+    #[cfg(not(windows))]
+    pub fn serial(_root: &str) -> Option<String> {
+        None
+    }
+    /// Etykieta i system plików dysku o danym korzeniu.
+    pub fn label_fs(root: &Path) -> (String, String) {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let want = root.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        disks.list().iter().find(|d| d.mount_point().to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase() == want).map(|d| (d.name().to_string_lossy().to_string(), d.file_system().to_string_lossy().to_string())).unwrap_or_default()
     }
     pub fn letters() -> Vec<String> {
         if !cfg!(windows) {
@@ -195,6 +214,11 @@ impl Env for AppEnv {
     }
     fn trash(&self, p: &Path) -> Result<(), String> {
         trash::delete(p).map_err(|e| e.to_string())
+    }
+    /// Strażnik ostatniej kopii: przed „do Kosza” i „usuń trwale” każdy plik musi mieć sprawdzony pełnym SHA-256 odpowiednik
+    /// w katalogu, który zostaje, albo kopię znaną Księdze dysków na podłączonym dysku. Inaczej operacja nie rusza.
+    fn guard_ops(&self, ops: &[Op]) -> Vec<Check> {
+        crate::book::guard_porzadki(&self.app, ops)
     }
 }
 

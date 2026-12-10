@@ -401,3 +401,37 @@ export const geoSetExcluded = (paths: string[], excluded: boolean) => invoke<Geo
 export const geoMerge = (ids: number[]) => invoke<GeoResult>('geo_merge', { ids })
 export const geoSplit = (id: number, at: number) => invoke<GeoResult>('geo_split', { id, at })
 export const geoGroupFiles = (id: number, limit = 200) => invoke<string[]>('geo_group_files', { id, limit })
+
+/* ===== Księga dysków i Mapa kopii (book.rs): stały spis dysków, kopie zdjęć na dyskach, strażnik ostatniej kopii ===== */
+export type BookEvent = { phase: 'list' | 'read' | 'confirm' | 'save' | ''; disk: string; diskName: string; item: number; items: number; done: number; total: number; bytesDone: number; bytesTotal: number; current: string }
+export type BookOutcome = {
+  disk: string; diskName: string; status: 'done' | 'partial' | 'cancelled' | 'offline'; files: number; bytes: number; added: number; changed: number; unchanged: number
+  cloud: number; unreadable: number; readErrors: number; unstable: number; removed: number; readBytes: number; skippedBytes: number; listSecs: number; readSecs: number; message: string
+}
+export type BookSummaryRun = { disks: BookOutcome[]; confirmed: number; confirmBytes: number; confirmSecs: number; recomputeSecs: number; totalSecs: number }
+export type BookState = { scanning: boolean; paused: boolean; event: BookEvent | null; done: { Ok: BookSummaryRun } | { Err: string } | null; note: string | null }
+export type BookDisk = {
+  id: string; name: string; label: string; fs: string; total: number; mount: string; lastSeen: number; lastScan: number | null; complete: boolean
+  files: number; bytes: number; checked: number; unchecked: number; cloud: number; uniqueFiles: number; uniqueBytes: number; unresolved: number; stats: string | null
+  online: boolean; nowAt: string | null
+}
+export type BookConnected = { id: string; root: string; label: string; total: number; knownAs: string | null }
+export type BookBucket = { groups: number; files: number; bytes: number }
+export type BookMap = { single: BookBucket; oneDisk: BookBucket; multi: BookBucket; byDisks: number[]; unresolved: number; unchecked: number; uncheckedCloud: number; files: number; disks: number }
+export type BookSingle = { disk: string; diskName: string; rel: string; size: number; mtime: number; similar: number }
+export type BookCopy = { disk: string; diskName: string; rel: string; size: number; mtime: number; confirmed: boolean }
+export type GuardItem = { path: string; verdict: 'safe' | 'offline' | 'last' | 'unknown'; disks: number; note: string }
+export type GuardReport = { safe: number; offline: number; last: number; unknown: number; items: GuardItem[] }
+export const bookState = () => invoke<BookState>('book_state')
+export const bookAck = () => invoke<void>('book_ack')
+export const bookDisks = () => invoke<BookDisk[]>('book_disks')
+export const bookConnected = () => invoke<BookConnected[]>('book_connected')
+export const bookSummary = () => invoke<BookMap>('book_summary')
+export const bookSingles = (disk: string | null, limit = 50, offset = 0) => invoke<BookSingle[]>('book_singles', { disk, limit, offset })
+export const bookCopies = (disk: string, rel: string) => invoke<BookCopy[]>('book_copies', { disk, rel })
+export const bookRename = (disk: string, name: string) => invoke<void>('book_rename', { disk, name })
+export const bookForget = (disk: string) => invoke<void>('book_forget', { disk })
+export const bookReport = () => invoke<string>('book_report')
+export const bookScan = (roots: string[], withSimilar = false) => invoke<void>('book_scan', { roots, withSimilar })
+export const bookControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<void>('book_control', { cmd })
+export const bookGuard = (paths: string[]) => invoke<GuardReport>('book_guard', { paths })
