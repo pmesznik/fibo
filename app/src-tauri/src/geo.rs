@@ -122,6 +122,17 @@ fn wait(c: &Ctl) -> Result<(), String> {
     }
 }
 
+/// Czytelny tekst z paniki (to, co program napisał przed upadkiem).
+pub(crate) fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = e.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = e.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "nieznany błąd".to_string()
+    }
+}
+
 fn regroup_locked(s: &mut State, p: &Params) {
     // Do grupowania trafiają tylko pliki z katalogów oznaczonych „Skanuj”; wykluczone nie są ruszane.
     let skip: std::collections::HashSet<&str> = s.dirs.iter().filter(|d| d.excluded).map(|d| d.path.as_str()).collect();
@@ -153,7 +164,7 @@ pub fn geo_scan(app: AppHandle, roots: Vec<String>, params: Option<Params>) -> R
             st(|s| s.progress = pr.clone());
             let _ = app.emit("geo-progress", pr);
         };
-        let res = (|| -> Result<(), String> {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
             let paths: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
             for r in &paths {
                 if !r.is_dir() {
@@ -167,7 +178,7 @@ pub fn geo_scan(app: AppHandle, roots: Vec<String>, params: Option<Params>) -> R
             let now_s = now();
             let chunks: Vec<&[PathBuf]> = files.chunks((total / 4).max(1)).collect();
             let mut metas: Vec<Meta> = Vec::with_capacity(total);
-            let mut failed = false;
+            let mut failure: Option<String> = None;
             std::thread::scope(|sc| {
                 let hs: Vec<_> = chunks
                     .iter()
@@ -177,29 +188,38 @@ pub fn geo_scan(app: AppHandle, roots: Vec<String>, params: Option<Params>) -> R
                             let mut v = Vec::with_capacity(ch.len());
                             for p in ch.iter() {
                                 if wait(c).is_err() {
-                                    return None;
+                                    return Err("przerwano".to_string());
                                 }
-                                if let Some(m) = core::read_meta(Path::new(p), now_s) {
-                                    v.push(m);
+                                // Jeden dziwny plik nie może wywrócić całego skanu: panika przy nim to błąd z nazwą pliku.
+                                match std::panic::catch_unwind(|| core::read_meta(Path::new(p), now_s)) {
+                                    Ok(Some(m)) => v.push(m),
+                                    Ok(None) => {}
+                                    Err(e) => return Err(format!("Błąd przy czytaniu pliku {}: {}", p.display(), panic_text(&*e))),
                                 }
                                 let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                                 if d % 200 == 0 {
                                     progress("read", d, total, &p.parent().map(|x| x.to_string_lossy().to_string()).unwrap_or_default());
                                 }
                             }
-                            Some(v)
+                            Ok(v)
                         })
                     })
                     .collect();
                 for h in hs {
                     match h.join() {
-                        Ok(Some(mut v)) => metas.append(&mut v),
-                        _ => failed = true,
+                        Ok(Ok(mut v)) => metas.append(&mut v),
+                        // Błąd (np. panika przy pliku) ma pierwszeństwo przed zwykłym „przerwano” z innego wątku.
+                        Ok(Err(e)) => {
+                            if failure.is_none() || failure.as_deref() == Some("przerwano") {
+                                failure = Some(e);
+                            }
+                        }
+                        Err(e) => failure = Some(format!("Błąd wewnętrzny wątku skanu: {}", panic_text(&*e))),
                     }
                 }
             });
-            if failed {
-                return Err("przerwano".into());
+            if let Some(e) = failure {
+                return Err(e);
             }
             progress("group", total, total, "");
             let mut dirs = names_fn(|n| core::classify_dirs(&metas, n));
@@ -218,7 +238,8 @@ pub fn geo_scan(app: AppHandle, roots: Vec<String>, params: Option<Params>) -> R
                 s.done = true;
             });
             Ok(())
-        })();
+        }))
+        .unwrap_or_else(|e| Err(format!("Błąd wewnętrzny skanu: {}", panic_text(&*e))));
         SCANNING.store(false, Ordering::SeqCst);
         let _ = app.emit("geo-done", res.err());
     });
