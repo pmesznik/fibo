@@ -21,6 +21,7 @@ import { Duplicates } from './Duplicates'
 import { DiskCleanup } from './DiskCleanup'
 import { PhotoGroups } from './PhotoGroups'
 import { DiskBook } from './DiskBook'
+import { PelnyPorzadek } from './PelnyPorzadek'
 import { UpdateDialog, useUpdater } from './Updater'
 import { exportSidecars, getSidecarEnabled, importSidecars, setSidecarEnabled } from './api'
 import {
@@ -66,7 +67,7 @@ import {
 const setCache = new WeakMap<number[], Set<number>>()
 const setOf = (a: number[]) => { let s = setCache.get(a); if (!s) { s = new Set(a); setCache.set(a, s) } return s }
 
-type Mode = 'library' | 'albums' | 'favs' | 'people' | 'dups' | 'disk' | 'geo' | 'book' | 'map'
+type Mode = 'library' | 'albums' | 'favs' | 'people' | 'dups' | 'disk' | 'geo' | 'book' | 'pelny' | 'map'
 type Sort = 'date-desc' | 'date-asc' | 'name' | 'rating' | 'size' | 'custom'
 type Group = 'year' | 'month' | 'none'
 type Theme = 'auto' | 'light' | 'dark'
@@ -101,6 +102,7 @@ const TABS: { id: Mode; icon: typeof Images; label: string }[] = [
   { id: 'disk', icon: Save, label: 'Porządki' },
   { id: 'geo', icon: Compare, label: 'Katalogi zdjęć' },
   { id: 'book', icon: Save, label: 'Księga dysków' },
+  { id: 'pelny', icon: Compare, label: 'Pełny porządek' },
   { id: 'map', icon: MapPin, label: 'Mapa' },
 ]
 
@@ -177,6 +179,9 @@ export default function App() {
   const [bookBusy, setBookBusy] = useState(false)
   useEffect(() => { if (mode === 'book') setBookSeen(true) }, [mode])
   useEffect(() => { if (mode === 'geo') setGeoSeen(true) }, [mode])
+  const [pelnySeen, setPelnySeen] = useState(false)
+  const [pelnyBusy, setPelnyBusy] = useState(false)
+  useEffect(() => { if (mode === 'pelny') setPelnySeen(true) }, [mode])
   useEffect(() => { if (mode === 'disk') setDiskSeen(true) }, [mode])
   const [drawer, setDrawer] = useState(false)
   const [query, setQuery] = useState('')
@@ -1276,7 +1281,7 @@ export default function App() {
 
       <nav id="tabs" className="glass" aria-label="Widoki">
         {TABS.map((t) => (
-          <button key={t.id} className={`${(person && !person.memory ? 'people' : mode) === t.id ? 'active' : ''}${(t.id === 'disk' && diskBusy) || (t.id === 'book' && bookBusy) ? ' working' : ''}`} title={t.id === 'disk' && diskBusy ? 'Porządki: trwa operacja' : t.id === 'book' && bookBusy ? 'Księga dysków: trwa skan' : undefined} aria-current={(person && !person.memory ? 'people' : mode) === t.id ? 'page' : undefined}
+          <button key={t.id} className={`${(person && !person.memory ? 'people' : mode) === t.id ? 'active' : ''}${(t.id === 'disk' && diskBusy) || (t.id === 'book' && bookBusy) || (t.id === 'pelny' && pelnyBusy) ? ' working' : ''}`} title={t.id === 'disk' && diskBusy ? 'Porządki: trwa operacja' : t.id === 'book' && bookBusy ? 'Księga dysków: trwa skan' : undefined} aria-current={(person && !person.memory ? 'people' : mode) === t.id ? 'page' : undefined}
             // Przełączenie jako przejście: okno od razu reaguje na kliknięcie, a cięższy widok rysuje się bez blokowania.
             onClick={() => startTransition(() => { setMode(t.id); if (t.id === 'albums') setFolder(null); if (t.id === 'albums' || t.id === 'library') { setAlbumId(null); setPerson(null) } })}>
             <t.icon size={19} strokeWidth={1.8} />
@@ -1820,6 +1825,13 @@ export default function App() {
         {bookSeen && (
           <div hidden={mode !== 'book'}>
             <DiskBook say={say} onBusy={setBookBusy} />
+          </div>
+        )}
+
+        {/* Pełny porządek zostaje zamontowany po pierwszym wejściu: wybory kreatora i próba na sucho trwają po zmianie zakładki. */}
+        {pelnySeen && (
+          <div hidden={mode !== 'pelny'}>
+            <PelnyPorzadek say={say} onBusy={setPelnyBusy} />
           </div>
         )}
 

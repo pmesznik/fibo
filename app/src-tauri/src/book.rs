@@ -36,7 +36,7 @@ fn ctl() -> Arc<Ctl> {
 }
 
 /// Księga zostaje otwarta raz (z ochroną przed uszkodzeniem); komunikat o naprawie czeka na interfejs.
-fn book(app: &AppHandle) -> Result<Book, String> {
+pub(crate) fn book(app: &AppHandle) -> Result<Book, String> {
     static OPENED: OnceLock<PathBuf> = OnceLock::new();
     let path = app.path().app_data_dir().map_err(|e| e.to_string())?.join("ksiega").join("ksiega.db");
     if OPENED.get().is_none() {
@@ -151,7 +151,7 @@ impl Vols for SysVols {
     }
 }
 
-fn vols_for(book: &Book) -> SysVols {
+pub(crate) fn vols_for(book: &Book) -> SysVols {
     SysVols::new(book.disks().unwrap_or_default().into_iter().map(|d| (d.id, PathBuf::from(d.mount))).collect())
 }
 

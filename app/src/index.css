@@ -578,3 +578,11 @@ table{width:100%;border-collapse:collapse;font-size:14px;table-layout:fixed}
 .pd-sum{overflow-wrap:anywhere;max-height:120px;overflow-y:auto}
 .pd-stats>div{min-width:0}
 .pd-stats b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* Pełny porządek: pasek etapów kreatora */
+.dc .pp-steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:0 0 12px}
+.dc .pp-steps button{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:10px 12px;border-radius:14px;background:var(--surface);border:1px solid var(--glass-line);text-align:left}
+.dc .pp-steps button small{color:var(--muted);font-size:12px}
+.dc .pp-steps button.cur{border-color:var(--accent)}
+.dc .pp-steps button.stale{border-color:var(--warn)}
+.dc .pp-steps button.stale small{color:var(--warn)}
