@@ -1,0 +1,353 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
+import {
+  bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
+  pelnyAnalyze, pelnyApplyHints, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyReport, pelnyReset, pelnySetDirs, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
+  type BookDisk, type BookEvent, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
+} from './api'
+
+/**
+ * Pełny porządek, etapy 1-4: Dyski, Analiza, Decyzje, Plan (z próbą na sucho).
+ * Na tym etapie kreator NICZEGO nie zmienia na dyskach: czyta Księgę dysków, buduje plan, sprawdza go jako całość i robi próbę na sucho (tylko odczyt).
+ * Wybory zostają przy skakaniu między etapami, a etapy, których podstawa się zmieniła, są oznaczane jako nieaktualne.
+ */
+const fmt = (n: number) => Math.round(n).toLocaleString('pl-PL')
+const size = (n: number) => n >= 1e12 ? `${(n / 1e12).toFixed(2).replace('.', ',')} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e11 ? 0 : 1).replace('.', ',')} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1).replace('.', ',')} MB` : `${Math.max(0, Math.round(n / 1e3))} KB`
+const day = (t: number | null) => (t ? new Date(t * 1000).toLocaleDateString('pl-PL') : 'nigdy')
+
+const STAGES: [number, string, string][] = [[1, '1. Dyski', 'które dyski'], [2, '2. Analiza', 'duplikaty i foldery'], [3, '3. Decyzje', 'Twoje wybory'], [4, '4. Plan', 'próba na sucho']]
+const ROLES: [PelnyRole, string][] = [['neutral', 'bez decyzji'], ['good', 'zachowaj (najlepsze miejsce)'], ['collect', 'zbierz do uporządkowanych'], ['exclude', 'wyklucz z planu']]
+
+export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err') => void; onBusy?: (b: boolean) => void }) {
+  const [view, setView] = useState<PelnyView | null>(null)
+  const [disks, setDisks] = useState<BookDisk[]>([])
+  const [pick, setPick] = useState<Set<string>>(new Set())
+  const [busy, setBusy] = useState('')
+  const [err, setErr] = useState('')
+  const [scan, setScan] = useState<BookEvent | null>(null)
+  const [rep, setRep] = useState('')
+  const [repSaved, setRepSaved] = useState('')
+  const [resetAsk, setResetAsk] = useState(false)
+  const alive = useRef(true)
+
+  const names = (id: string | null) => (id ? disks.find((d) => d.id === id)?.name ?? id : '')
+  const stage = view?.stage ?? 1
+
+  const reloadDisks = useCallback(async () => { try { setDisks(await bookDisks()) } catch (e) { setErr(String(e)) } }, [])
+  useEffect(() => {
+    alive.current = true
+    pelnyState().then((v) => { if (alive.current) { setView(v); setPick(new Set(v.disks)) } }).catch((e) => setErr(String(e)))
+    reloadDisks()
+    bookState().then((s) => { if (alive.current && s?.scanning) setScan(s.event) }).catch(() => {})
+    const subs = [
+      listen<BookEvent>('book-progress', (e) => setScan(e.payload)),
+      listen('book-done', () => { setScan(null); reloadDisks() }),
+    ]
+    return () => { alive.current = false; subs.forEach((p) => p.then((f) => f())) }
+  }, [reloadDisks])
+  useEffect(() => { onBusy?.(!!busy) }, [busy, onBusy])
+
+  const run = async <T,>(label: string, f: () => Promise<T>): Promise<T | undefined> => {
+    setErr(''); setBusy(label)
+    try { return await f() } catch (e) { setErr(String(e)); return undefined } finally { if (alive.current) setBusy('') }
+  }
+  const apply = (v?: PelnyView) => { if (v) setView(v) }
+  const go = async (s: number) => { const v = await run('stage', () => pelnyStage(s)); apply(v) }
+
+  const analyze = async () => {
+    const v = await run('Analizuję spis dysków…', () => pelnyAnalyze([...pick]))
+    apply(v)
+  }
+
+  const copyText = async (text: string) => {
+    try { await navigator.clipboard.writeText(text); return true } catch { /* awaryjnie */ }
+    const a = document.createElement('textarea'); a.value = text; document.body.appendChild(a); a.select()
+    try { return document.execCommand('copy') } finally { a.remove() }
+  }
+  const showReport = async () => { try { setRep(await pelnyReport()) } catch (e) { setRep(`Nie udało się zrobić raportu: ${e}`) } }
+
+  if (!view) return <div className="dc"><div className="head"><div><h1 className="h1">Pełny porządek</h1><p className="sub">Wczytuję…</p></div></div>{err && <div className="verdict warn" role="alert"><div>{err}</div></div>}</div>
+
+  const stale = (s: number) => (s === 2 && view.stale.analysis) || (s === 4 && (view.stale.plan || (view.plan && view.stale.dry && !!view.dry)))
+  const reached = (s: number) => s === 1 || (s >= 2 && !!view.analysis) || (s === 4 && !!view.plan)
+  const stepper = (
+    <div className="pp-steps" role="navigation" aria-label="Etapy">
+      {STAGES.map(([n, t, sub]) => (
+        <button key={n} className={`${stage === n ? 'cur' : ''}${stale(n) ? ' stale' : ''}`} disabled={!!busy || (n > 1 && !view.analysis && n !== stage)} aria-current={stage === n ? 'step' : undefined} onClick={() => go(n)}>
+          <b>{t}</b><small>{stale(n) ? 'nieaktualny po zmianie' : reached(n) ? sub : sub}</small>
+        </button>
+      ))}
+    </div>
+  )
+  const banner = (
+    <div className="verdict ok" role="note"><span style={{ fontSize: 20 }}>✓</span><div>Ta wersja niczego nie zmienia na dyskach. Plan powstaje i jest sprawdzany tylko na papierze oraz w próbie na sucho (sam odczyt). Wykonanie planu (przenoszenie, kwarantanna, kopia zapasowa) dojdzie w następnym kroku.</div></div>
+  )
+
+  /* ===== Etap 1: Dyski ===== */
+  const online = disks.filter((d) => d.online)
+  const stage1 = (
+    <>
+      <div className="head"><div><h1 className="h1">Pełny porządek</h1><p className="sub">Wybierz dyski, które mają wziąć udział. Kopie na dyskach odłączonych nie są ruszane i nie liczą się jako kopie (nie da się ich sprawdzić).</p></div></div>
+      {banner}
+      {disks.length === 0 && <div className="sec"><b>Księga dysków jest pusta.</b><p className="muted" style={{ margin: '6px 0 0' }}>Zeskanuj dyski w zakładce „Księga dysków” albo przyciskiem poniżej, gdy dysk jest podłączony.</p></div>}
+      <div style={{ display: 'grid', gap: 12 }}>
+        {disks.map((d) => (
+          <div key={d.id} className="sec" style={{ margin: 0, opacity: d.online ? 1 : 0.65 }}>
+            <h3 style={{ marginBottom: 4 }}>
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <input type="checkbox" disabled={!d.online || !d.lastScan} checked={pick.has(d.id)} aria-label={`Użyj dysku ${d.name}`} onChange={(e) => setPick((p) => { const n = new Set(p); if (e.target.checked) n.add(d.id); else n.delete(d.id); return n })} />
+                <span>{d.name}</span>
+              </label>
+              <span className={`chip sm ${d.online ? 'ok' : ''}`} style={{ marginLeft: 'auto' }}>{d.online ? `podłączony ${d.nowAt ?? ''}` : 'odłączony'}</span>
+            </h3>
+            <div className="muted" style={{ fontSize: 13 }}>{fmt(d.files)} plików · {size(d.bytes)} · ostatni skan: {day(d.lastScan)} {d.lastScan ? (d.complete ? '(cały dysk)' : '(niepełny)') : ''}</div>
+            <div style={{ margin: '8px 0', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {!d.lastScan && <span className="chip sm warn">jeszcze nieskanowany</span>}
+              {d.lastScan && !d.complete && <span className="chip sm warn">skan niepełny: kopie mogą być niewidoczne</span>}
+              {d.unresolved > 0 && <span className="chip sm warn">{fmt(d.unresolved)} czeka na potwierdzenie SHA-256 (nie ruszane)</span>}
+              {d.cloud > 0 && <span className="chip sm">{fmt(d.cloud)} tylko w chmurze (nie ruszane)</span>}
+              {!d.online && <span className="chip sm">nie weźmie udziału</span>}
+            </div>
+            <button className="hook" disabled={!d.online || !!scan || !d.nowAt} onClick={async () => { try { await bookScan([d.nowAt as string], false) } catch (e) { setErr(String(e)) } }}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
+          </div>
+        ))}
+      </div>
+      {scan && (
+        <div className="sec" role="status" style={{ borderColor: 'var(--accent)' }}>
+          <b>Skan dysku {scan.diskName}</b> <span className="muted">· {scan.phase === 'list' ? `znaleziono ${fmt(scan.done)} plików` : `${fmt(scan.done)} z ${fmt(scan.total)}`}</span>
+          <div style={{ marginTop: 8 }}><button className="danger" onClick={() => bookControl('cancel')}>Przerwij skan</button></div>
+        </div>
+      )}
+      {online.length > 0 && pick.size === 0 && <p className="muted">Zaznacz co najmniej jeden podłączony, zeskanowany dysk.</p>}
+    </>
+  )
+
+  /* ===== Etap 2 i 3: foldery ===== */
+  const a = view.analysis
+  const stage2 = a && (
+    <>
+      <div className="head"><div><h1 className="h1">Analiza</h1><p className="sub">Co jest na wybranych dyskach i gdzie są kopie. Kopią jest plik o identycznym pełnym SHA-256 na podłączonym dysku; kwarantanna, folder kopii zapasowej, kosz i pliki tylko w chmurze kopią nie są.</p></div></div>
+      {view.stale.analysis && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>Księga dysków zmieniła się po tej analizie (nowy skan). Wyniki mogą być nieaktualne. Twoje wybory zostały zachowane. <button className="hook" disabled={!!busy} onClick={analyze}>Przelicz analizę</button></div></div>}
+      <div style={{ display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fill,minmax(210px,1fr))' }}>
+        <div className="kpi"><small>Pliki w analizie</small><b>{fmt(a.files)}</b><em>{size(a.bytes)} na {fmt(a.disks)} dyskach</em></div>
+        <div className="kpi"><small>Duplikaty</small><b>{fmt(a.dupExtraFiles)}</b><em>nadmiarowych plików w {fmt(a.dupGroups)} zdjęciach, {size(a.dupExtraBytes)} do odzyskania</em></div>
+        <div className="kpi"><small>Jedyne egzemplarze</small><b>{fmt(a.singleFiles)}</b><em>{size(a.singleBytes)}: tych pilnujemy najbardziej</em></div>
+        <div className="kpi"><small>Nie ruszane</small><b>{fmt(a.unchecked + a.cloud)}</b><em>{fmt(a.unchecked)} bez pełnego SHA-256, {fmt(a.cloud)} tylko w chmurze</em></div>
+      </div>
+      {a.special > 0 && <p className="muted" style={{ fontSize: 13 }}>{fmt(a.special)} plików leży w kwarantannie, folderze kopii zapasowej albo koszu. Nie są kopiami i nie są ruszane.</p>}
+      <div className="sec"><h3>Foldery z kopiami</h3><p className="muted" style={{ margin: '0 0 8px' }}>Tu już możesz coś zdecydować (zachować, zebrać, wykluczyć, nazwać). Decyzje zostają przy przechodzeniu między etapami.</p>
+        <DirTable view={view} disks={disks} onView={setView} onErr={setErr} onlyCopiesDefault /></div>
+    </>
+  )
+
+  const d = view.decisions
+  const selDisks = disks.filter((x) => view.disks.includes(x.id))
+  const stage3 = (
+    <>
+      <div className="head"><div><h1 className="h1">Decyzje</h1><p className="sub">Powiedz, które foldery są najlepszym miejscem, które zbierać i gdzie, a które w ogóle zostawić. Każda zmiana unieważnia plan i próbę na sucho (zobaczysz to w etapie 4).</p></div></div>
+      <div className="sec">
+        <h3>Ustawienia ogólne</h3>
+        <div style={{ display: 'grid', gap: 10, gridTemplateColumns: 'repeat(auto-fill,minmax(260px,1fr))' }}>
+          <label>Dysk docelowy dla zbieranych plików<br />
+            <select aria-label="Dysk docelowy" value={d.targetDisk ?? ''} onChange={async (e) => apply(await run('opt', () => pelnySetOptions({ targetDisk: e.target.value || null, destRoot: d.destRoot, dedupe: d.dedupe, backupMode: d.backupMode, backupDisk: d.backupDisk })))}>
+              <option value="">Każdy plik zostaje na swoim dysku</option>
+              {selDisks.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select></label>
+          <label>Folder główny porządku<br />
+            <input aria-label="Folder główny porządku" defaultValue={d.destRoot} key={d.destRoot} onBlur={async (e) => { if (e.target.value !== d.destRoot) apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: e.target.value, dedupe: d.dedupe, backupMode: d.backupMode, backupDisk: d.backupDisk }))) }} /></label>
+        </div>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '10px 0 0' }}><input type="checkbox" checked={d.dedupe} onChange={async (e) => apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: d.destRoot, dedupe: e.target.checked, backupMode: d.backupMode, backupDisk: d.backupDisk })))} /> Duplikaty trafiają do kwarantanny (zostaje zawsze jedna kopia, nic nie jest kasowane)</label>
+      </div>
+      <div className="sec">
+        <h3>Kopia zapasowa przed ruszeniem plików</h3>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', margin: '4px 0' }}><input type="radio" name="bm" checked={d.backupMode === 'full'} onChange={async () => apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: d.destRoot, dedupe: d.dedupe, backupMode: 'full', backupDisk: d.backupDisk })))} /> <span><b>Pełna kopia jedynych kopii</b> (domyślnie). Każdy plik, który ma tylko jeden egzemplarz i zostanie przeniesiony, dostaje przed ruszeniem kopię na wskazanym dysku, sprawdzoną SHA-256.</span></label>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', margin: '4px 0' }}><input type="radio" name="bm" checked={d.backupMode === 'index'} onChange={async () => apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: d.destRoot, dedupe: d.dedupe, backupMode: 'index', backupDisk: d.backupDisk })))} /> <span><b>Tylko spis</b>. Dozwolone wyłącznie, gdy wszystkie przenosiny zostają na jednym dysku (na przykład dysk docelowy to „każdy plik zostaje na swoim dysku”).</span></label>
+        {d.backupMode === 'full' && (
+          <label style={{ display: 'block', marginTop: 8 }}>Dysk na kopię zapasową (musi być inny niż dysk kopiowanych plików)<br />
+            <select aria-label="Dysk kopii zapasowej" value={d.backupDisk ?? ''} onChange={async (e) => apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: d.destRoot, dedupe: d.dedupe, backupMode: d.backupMode, backupDisk: e.target.value || null })))}>
+              <option value="">Wybierz dysk…</option>
+              {online.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select></label>
+        )}
+      </div>
+      <div className="sec">
+        <h3>Foldery</h3>
+        <div style={{ marginBottom: 8 }}><button disabled={!!busy} onClick={async () => { apply(await run('hints', pelnyApplyHints)); say('Zastosowano podpowiedzi tam, gdzie nie było jeszcze decyzji.', 'ok') }}>Zastosuj podpowiedzi z nazw folderów</button> <span className="muted" style={{ fontSize: 13 }}>(DCIM, Telefon, Pobrane → zbierz; nazwa z rokiem i miejscem → zachowaj; tylko tam, gdzie nie ma jeszcze Twojej decyzji)</span></div>
+        <DirTable view={view} disks={disks} onView={setView} onErr={setErr} />
+      </div>
+    </>
+  )
+
+  /* ===== Etap 4: Plan ===== */
+  const p = view.plan
+  const dry = view.dry
+  const planFresh = p && !view.stale.plan
+  const stage4 = (
+    <>
+      <div className="head"><div><h1 className="h1">Plan</h1><p className="sub">Plan jest wersjonowany i sprawdzany jako całość: po jego wykonaniu każde zdjęcie musi mieć żywy egzemplarz. Próba na sucho czyta pliki, nic nie zmienia.</p></div></div>
+      {banner}
+      {p && view.stale.plan && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>Ten plan powstał przed ostatnią zmianą decyzji albo analizy. Zbuduj go ponownie, zanim uwierzysz w liczby poniżej.</div></div>}
+      <div className="sec">
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button className="hook" disabled={!!busy} onClick={async () => apply(await run('Buduję plan…', pelnyBuild))}>{p ? 'Zbuduj plan ponownie' : 'Zbuduj plan'}</button>
+          <button disabled={!!busy || !p} onClick={async () => { const v = await run('Próba na sucho: czytam dyski…', pelnyDryRun); apply(v) }}>Próba na sucho</button>
+          {busy.startsWith('Próba') && <button className="danger" onClick={() => pelnyCancel()}>Przerwij</button>}
+          {busy && busy !== 'stage' && busy !== 'opt' && <span className="muted" role="status">{busy}</span>}
+        </div>
+      </div>
+      {p && (
+        <>
+          <div style={{ display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fill,minmax(210px,1fr))' }}>
+            <div className="kpi"><small>Wersja planu</small><b>{p.version}</b><em>{planFresh ? 'aktualny' : 'nieaktualny'}</em></div>
+            <div className="kpi"><small>Przeniesienia</small><b>{fmt(p.moves)}</b><em>jedyne egzemplarze do uporządkowanych folderów</em></div>
+            <div className="kpi"><small>Duplikaty do kwarantanny</small><b>{fmt(p.dups)}</b><em>zostaje zawsze świadek (kopia)</em></div>
+            <div className="kpi"><small>Kopia zapasowa</small><b>{fmt(p.backupFiles)}</b><em>{p.backupMode === 'full' ? `${size(p.backupBytes)} na dysku ${names(p.backupDisk) || '(nie wybrano)'}` : 'tylko spis'}</em></div>
+          </div>
+          {p.violations.length > 0 && (
+            <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div><b>Plan jest zablokowany (nic nie zostało ruszone):</b>
+              <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>{p.violations.slice(0, 12).map((v, i) => <li key={i}>{v.message}</li>)}</ul>
+              {p.violations.length > 12 && <div className="muted">… i {p.violations.length - 12} kolejnych</div>}</div></div>
+          )}
+          {p.violations.length === 0 && <div className="verdict ok" role="status"><span style={{ fontSize: 20 }}>✓</span><div>Kontrola całości planu: żadne zdjęcie nie straci ostatniego egzemplarza.</div></div>}
+          {p.notes.map((n, i) => <p key={i} className="muted" style={{ fontSize: 13 }}>{n}</p>)}
+        </>
+      )}
+      {dry && (
+        <div className="sec" role="status" style={{ borderColor: dry.canRun && !view.stale.dry ? 'var(--ok)' : 'var(--warn)' }}>
+          <h3>Wynik próby na sucho{view.stale.dry ? ' (nieaktualny: plan się zmienił)' : ''}</h3>
+          <div>W porządku: <b>{fmt(dry.ok)}</b> · pominięte (zmienione albo zajęte): <b>{fmt(dry.skipped)}</b> · zablokowane: <b>{fmt(dry.blocked)}</b> · pliki towarzyszące: {fmt(dry.sidecars)}</div>
+          {Object.entries(dry.space).map(([disk, [need, free]]) => <div key={disk} className="muted" style={{ fontSize: 13 }}>Miejsce na {names(disk)}: potrzeba {size(need)} (z zapasem 5%), wolne {free == null ? 'nieznane' : size(free)}</div>)}
+          {dry.warnings.map((w, i) => <div key={i} className="muted" style={{ fontSize: 13 }}>Uwaga: {w}</div>)}
+          {dry.violations.length > 0 && <ul style={{ margin: '8px 0 0', paddingLeft: 20 }}>{dry.violations.slice(0, 12).map((v, i) => <li key={i}>{v.message}</li>)}</ul>}
+          <p style={{ margin: '8px 0 0' }}><b>{dry.canRun ? 'Plan przeszedł próbę. Po dodaniu wykonania będzie można go uruchomić.' : 'Plan nie przeszedł próby: popraw decyzje i zbuduj go ponownie.'}</b></p>
+        </div>
+      )}
+      {p && <StepList view={view} names={names} />}
+    </>
+  )
+
+  const body = !view.analysis && stage > 1 ? stage1 : stage === 1 ? stage1 : stage === 2 ? stage2 : stage === 3 ? stage3 : stage4
+  const next = stage === 1
+    ? <button className="hook" disabled={!!busy || pick.size === 0 || !!scan} onClick={analyze}>Dalej: analiza</button>
+    : stage === 2 ? <button className="hook" disabled={!!busy} onClick={() => go(3)}>Dalej: decyzje</button>
+    : stage === 3 ? <button className="hook" disabled={!!busy} onClick={async () => apply(await run('Buduję plan…', pelnyBuild))}>Dalej: zbuduj plan</button>
+    : null
+
+  return (
+    <div className="dc" style={{ paddingBottom: 90 }}>
+      {stepper}
+      {body}
+      {err && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{err}</div></div>}
+      {rep && (
+        <div className="sec">
+          <b>Raport tekstowy</b> <span className="muted">(do wklejenia w czacie)</span>
+          <textarea className="mono" readOnly aria-label="Treść raportu" value={rep} style={{ width: '100%', minHeight: 180, maxHeight: 360, fontSize: 12.5, marginTop: 8 }} onFocus={(e) => e.currentTarget.select()} />
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 8 }}>
+            <button className="hook" onClick={async () => say((await copyText(rep)) ? 'Raport skopiowany do schowka.' : 'Nie udało się skopiować: zaznacz tekst i skopiuj ręcznie.', 'ok')}>Kopiuj do schowka</button>
+            <button onClick={async () => { try { setRepSaved(await diskopsReportSave(rep)); say('Raport zapisany.', 'ok') } catch (e) { say(`${e}`, 'err') } }}>Zapisz do pliku</button>
+            <button onClick={() => setRep('')}>Zamknij</button>
+          </div>
+          {repSaved && <p className="muted" style={{ fontSize: 12.5, margin: '8px 0 0' }}>Zapisano: <span className="mono">{repSaved}</span></p>}
+        </div>
+      )}
+      <div className="dock glass"><div className="row">
+        {stage > 1 && <button disabled={!!busy} onClick={() => go(stage - 1)}>← Wstecz</button>}
+        <span className="muted" style={{ fontSize: 13 }}>
+          {view.analysis ? `${fmt(view.analysis.files)} plików · ${fmt(view.analysis.dupExtraFiles)} duplikatów` : 'wybierz dyski'}
+          {view.plan ? ` · plan v${view.plan.version}: ${fmt(view.plan.moves)} przeniesień, ${fmt(view.plan.dups)} duplikatów` : ''}
+        </span>
+        <span style={{ flex: 1 }} />
+        {view.plan && <button disabled={!!busy} onClick={showReport}>Raport tekstowy</button>}
+        {view.analysis && !resetAsk && <button disabled={!!busy} onClick={() => setResetAsk(true)}>Zacznij od nowa</button>}
+        {resetAsk && <><span className="muted" style={{ fontSize: 13 }}>Wybory i plan znikną (dyski i księga zostają bez zmian).</span><button className="danger" onClick={async () => { setResetAsk(false); apply(await run('reset', pelnyReset)); setPick(new Set()) }}>Tak, zacznij od nowa</button><button onClick={() => setResetAsk(false)}>Nie</button></>}
+        {next}
+      </div></div>
+    </div>
+  )
+}
+
+/* ===== Tabela folderów (etapy 2 i 3) ===== */
+function DirTable({ view, disks, onView, onErr, onlyCopiesDefault }: { view: PelnyView; disks: BookDisk[]; onView: (v: PelnyView) => void; onErr: (e: string) => void; onlyCopiesDefault?: boolean }) {
+  const [rows, setRows] = useState<PelnyDir[]>([])
+  const [total, setTotal] = useState(0)
+  const [q, setQ] = useState('')
+  const [disk, setDisk] = useState('')
+  const [copies, setCopies] = useState(!!onlyCopiesDefault)
+  const [decided, setDecided] = useState(false)
+  const PAGE = 100
+  const load = useCallback(async (offset: number) => {
+    try {
+      const r = await pelnyDirs({ query: q, disk, onlyCopies: copies, onlyDecided: decided, offset, limit: PAGE })
+      setTotal(r.total); setRows((x) => (offset === 0 ? r.rows : [...x, ...r.rows]))
+    } catch (e) { onErr(String(e)) }
+  }, [q, disk, copies, decided, onErr])
+  useEffect(() => { const t = setTimeout(() => load(0), 150); return () => clearTimeout(t) }, [load])
+  const dname = (id: string) => disks.find((d) => d.id === id)?.name ?? id
+  const change = async (r: PelnyDir, role: PelnyRole, name: string | null) => {
+    try {
+      const v = await pelnySetDirs([{ disk: r.disk, dir: r.dir, role, name }])
+      onView(v)
+      setRows((x) => x.map((y) => (y.disk === r.disk && y.dir === r.dir ? { ...y, role, name } : y)))
+    } catch (e) { onErr(String(e)) }
+  }
+  return (
+    <>
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
+        <input aria-label="Szukaj folderu" placeholder="Szukaj folderu…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <select aria-label="Dysk" value={disk} onChange={(e) => setDisk(e.target.value)}><option value="">Wszystkie dyski</option>{view.disks.map((id) => <option key={id} value={id}>{dname(id)}</option>)}</select>
+        <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}><input type="checkbox" checked={copies} onChange={(e) => setCopies(e.target.checked)} /> tylko z kopiami</label>
+        <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}><input type="checkbox" checked={decided} onChange={(e) => setDecided(e.target.checked)} /> tylko z moją decyzją</label>
+        <span className="muted" style={{ fontSize: 13 }}>{fmt(total)} folderów</span>
+      </div>
+      {rows.length === 0 && <p className="muted">Brak folderów dla tego filtra.</p>}
+      <table>
+        <thead><tr><th>Folder</th><th className="n">Pliki</th><th className="n">z kopią</th><th className="n">jedyne</th><th style={{ width: 230 }}>Decyzja</th></tr></thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={`${r.disk}|${r.dir}`}>
+              <td><bdi className="mono">{r.dir || '(korzeń dysku)'}</bdi><div className="muted" style={{ fontSize: 12 }}>{dname(r.disk)}{r.hint && r.role === 'neutral' ? ` · podpowiedź: ${r.hint === 'collect' ? 'zbierz' : 'zachowaj'}` : ''}</div>
+                {r.role === 'collect' && <input aria-label={`Nazwa folderu docelowego dla ${r.dir}`} placeholder="własna nazwa (domyślnie rok-miesiąc)" defaultValue={r.name ?? ''} style={{ marginTop: 4, width: '100%' }} onBlur={(e) => { if ((e.target.value || null) !== (r.name || null)) change(r, r.role, e.target.value || null) }} />}
+              </td>
+              <td className="n">{fmt(r.files)}</td><td className="n">{fmt(r.withCopy)}</td><td className="n">{fmt(r.unique)}</td>
+              <td><select aria-label={`Decyzja dla ${r.dir || 'korzenia'}`} value={r.role} onChange={(e) => change(r, e.target.value as PelnyRole, r.name)}>
+                {ROLES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length < total && <button style={{ marginTop: 8 }} onClick={() => load(rows.length)}>Pokaż więcej</button>}
+    </>
+  )
+}
+
+function StepList({ view, names }: { view: PelnyView; names: (id: string | null) => string }) {
+  const [kind, setKind] = useState<string>('')
+  const [steps, setSteps] = useState<PelnyStep[]>([])
+  const [total, setTotal] = useState(0)
+  const ver = view.plan?.version
+  const dryKey = view.dry ? view.dry.steps.length : -1
+  const load = useCallback(async (offset: number) => {
+    try { const [t, r] = await pelnySteps(kind || null, offset, 50); setTotal(t); setSteps((s) => (offset === 0 ? r : [...s, ...r])) } catch { /* plan jeszcze nie gotowy */ }
+  }, [kind])
+  useEffect(() => { load(0) }, [load, ver, dryKey])
+  return (
+    <div className="sec">
+      <h3>Kroki planu</h3>
+      <label>Pokaż: <select aria-label="Rodzaj kroków" value={kind} onChange={(e) => setKind(e.target.value)}><option value="">wszystkie</option><option value="move">przeniesienia</option><option value="dup">duplikaty do kwarantanny</option></select></label>
+      <table style={{ marginTop: 8 }}><thead><tr><th>Co</th><th>Skąd</th><th>Dokąd / co zostaje</th><th className="n">Rozmiar</th><th></th></tr></thead>
+        <tbody>
+          {steps.map((s) => (
+            <tr key={s.i}>
+              <td>{s.kind === 'move' ? 'przenieś' : 'duplikat do kwarantanny'}</td>
+              <td><bdi className="mono">{s.src.rel}</bdi><div className="muted" style={{ fontSize: 12 }}>{names(s.src.disk)}</div></td>
+              <td>{s.kind === 'move' && s.dst ? <><bdi className="mono">{s.dst.rel}</bdi><div className="muted" style={{ fontSize: 12 }}>{names(s.dst.disk)}</div></> : s.wit ? <>zostaje: <bdi className="mono">{s.wit.rel}</bdi><div className="muted" style={{ fontSize: 12 }}>{names(s.wit.disk)}</div></> : null}</td>
+              <td className="n">{size(s.size)}</td>
+              <td>{s.status && <span className={`chip sm ${s.status === 'ok' ? 'ok' : 'warn'}`} title={s.why}>{s.status === 'ok' ? 'ok' : s.status === 'skip' ? 'pominięty' : 'zablokowany'}</span>}{s.why && <div className="muted" style={{ fontSize: 12 }}>{s.why}</div>}</td>
+            </tr>
+          ))}
+        </tbody></table>
+      {steps.length < total && <button style={{ marginTop: 8 }} onClick={() => load(steps.length)}>Pokaż więcej ({fmt(total - steps.length)})</button>}
+      {total === 0 && <p className="muted">Plan nie ma kroków: nic do zrobienia przy tych decyzjach.</p>}
+    </div>
+  )
+}

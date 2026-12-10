@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "fibo"
-version = "0.4.92"
+version = "0.4.95"
 dependencies = [
  "fs2",
  "fs4",
@@ -1257,6 +1257,7 @@ dependencies = [
  "psd",
  "rawler",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

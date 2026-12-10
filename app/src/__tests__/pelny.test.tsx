@@ -1,0 +1,82 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+
+const invoked: { cmd: string; args?: any }[] = []
+const disk = (o: object) => ({ id: 'ser:AAAA', name: 'Zdjęcia 2019', label: 'F', fs: 'NTFS', total: 2e12, mount: 'E:\\', lastSeen: 1, lastScan: 1_700_000_000, complete: true, files: 1000, bytes: 4e11, checked: 1000, unchecked: 0, cloud: 0, uniqueFiles: 12, uniqueBytes: 3e9, unresolved: 0, stats: null, online: true, nowAt: 'E:\\', ...o })
+const disks = [disk({}), disk({ id: 'ser:BBBB', name: 'Kopie', nowAt: 'G:\\' }), disk({ id: 'ser:CCCC', name: 'Stary odłączony', online: false, nowAt: null })]
+const analysis = { disks: 2, files: 2000, bytes: 8e11, dupGroups: 40, dupExtraFiles: 55, dupExtraBytes: 2e9, singleFiles: 900, singleBytes: 4e11, unchecked: 3, cloud: 2, special: 0, dirs: 7 }
+const baseView = { stage: 1, disks: [] as string[], analysis: null as any, decisions: { dirs: {}, targetDisk: null, destRoot: 'Porzadek', dedupe: true, backupMode: 'full', backupDisk: null }, stale: { analysis: false, plan: false, dry: false }, plan: null as any, dry: null as any, busy: false }
+let view: any = { ...baseView }
+const dir = { disk: 'ser:AAAA', dir: 'Telefon/DCIM', files: 100, bytes: 1e9, withCopy: 60, unique: 40, unchecked: 0, cloud: 0, hint: 'collect', role: 'neutral', name: null }
+
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }))
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: async (cmd: string, args?: any) => {
+    invoked.push({ cmd, args })
+    switch (cmd) {
+      case 'pelny_state': return view
+      case 'book_disks': return disks
+      case 'book_state': return { scanning: false, paused: false, event: null, done: null, note: null }
+      case 'pelny_analyze': view = { ...view, stage: 2, disks: args.disks, analysis }; return view
+      case 'pelny_stage': view = { ...view, stage: args.stage }; return view
+      case 'pelny_dirs': return { total: 1, rows: [{ ...dir, role: view.decisions.dirs['ser:AAAA|Telefon/DCIM']?.role ?? 'neutral' }] }
+      case 'pelny_set_dirs': view = { ...view, decisions: { ...view.decisions, dirs: { 'ser:AAAA|Telefon/DCIM': { role: args.changes[0].role, name: null } } }, stale: { ...view.stale, plan: !!view.plan } }; return view
+      case 'pelny_build': view = { ...view, stage: 4, stale: { ...view.stale, plan: false }, plan: { version: 1, moves: 40, dups: 55, notes: [], backupFiles: 40, backupBytes: 1e9, backupMode: 'full', backupDisk: null, violations: [{ code: 'backup_no_disk', message: 'Nie wskazano dysku na kopię zapasową jedynych egzemplarzy.', step: null }] } }; return view
+      case 'pelny_steps': return [1, [{ i: 0, kind: 'move', src: { disk: 'ser:AAAA', rel: 'Telefon/DCIM/a.jpg' }, dst: { disk: 'ser:AAAA', rel: 'Porzadek/2023-11/a.jpg' }, wit: null, size: 4e6, status: '', why: '' }]]
+      case 'pelny_dry_run': view = { ...view, dry: { ok: 90, skipped: 3, blocked: 2, violations: [], steps: [], space: { 'ser:BBBB': [2e9, 1e12] }, backupBytes: 1e9, sidecars: 5, warnings: [], canRun: false } }; return view
+      case 'pelny_report': return 'RAPORT FIBO / Pełny porządek'
+      default: return null
+    }
+  },
+}))
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: async () => null }))
+
+afterEach(() => { cleanup(); invoked.length = 0; view = { ...baseView } })
+
+describe('Pełny porządek (etapy 1-4)', () => {
+  it('etap 1: odłączony dysk nie bierze udziału, analiza dostaje tylko zaznaczone dyski', async () => {
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText('Zdjęcia 2019')
+    expect(screen.getByText('nie weźmie udziału')).toBeTruthy()
+    expect((screen.getByLabelText('Użyj dysku Stary odłączony') as HTMLInputElement).disabled).toBe(true)
+    expect(screen.getByText(/niczego nie zmienia na dyskach/)).toBeTruthy()
+    const next = screen.getByRole('button', { name: 'Dalej: analiza' }) as HTMLButtonElement
+    expect(next.disabled).toBe(true)
+    fireEvent.click(screen.getByLabelText('Użyj dysku Zdjęcia 2019'))
+    fireEvent.click(screen.getByLabelText('Użyj dysku Kopie'))
+    fireEvent.click(next)
+    await screen.findByText('Analiza')
+    expect(invoked.find((i) => i.cmd === 'pelny_analyze')?.args).toEqual({ disks: ['ser:AAAA', 'ser:BBBB'] })
+    expect((await screen.findAllByText(/55/)).length).toBeGreaterThan(0)
+  })
+
+  it('decyzje o folderze unieważniają plan, a skok wstecz zachowuje wybory; blokada planu jest widoczna', async () => {
+    view = { ...baseView, stage: 3, disks: ['ser:AAAA', 'ser:BBBB'], analysis }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText('Decyzje')
+    const sel = await screen.findByLabelText('Decyzja dla Telefon/DCIM')
+    fireEvent.change(sel, { target: { value: 'collect' } })
+    await waitFor(() => expect(invoked.some((i) => i.cmd === 'pelny_set_dirs' && i.args.changes[0].role === 'collect')).toBe(true))
+    fireEvent.click(screen.getByRole('button', { name: 'Dalej: zbuduj plan' }))
+    await screen.findByText(/Plan jest zablokowany/)
+    expect(screen.getByText(/Nie wskazano dysku na kopię zapasową/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Próba na sucho' }))
+    await screen.findByText(/Plan nie przeszedł próby/)
+    expect(screen.getByText(/pliki towarzyszące: 5/)).toBeTruthy()
+    // Wstecz do decyzji: wybory zostają.
+    fireEvent.click(screen.getByRole('button', { name: '← Wstecz' }))
+    await screen.findByText('Ustawienia ogólne')
+    expect(((await screen.findByLabelText('Decyzja dla Telefon/DCIM')) as HTMLSelectElement).value).toBe('collect')
+  })
+
+  it('nieaktualna analiza i plan są oznaczone w pasku etapów', async () => {
+    view = { ...baseView, stage: 2, disks: ['ser:AAAA'], analysis, stale: { analysis: true, plan: false, dry: false } }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText(/Księga dysków zmieniła się po tej analizie/)
+    expect(screen.getAllByText('nieaktualny po zmianie').length).toBe(1)
+  })
+})

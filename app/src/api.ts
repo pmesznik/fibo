@@ -435,3 +435,48 @@ export const bookReport = () => invoke<string>('book_report')
 export const bookScan = (roots: string[], withSimilar = false) => invoke<void>('book_scan', { roots, withSimilar })
 export const bookControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<void>('book_control', { cmd })
 export const bookGuard = (paths: string[]) => invoke<GuardReport>('book_guard', { paths })
+
+/* ===== Pełny porządek (pelny.rs): kreator etapy 1-4 (Dyski, Analiza, Decyzje, Plan z próbą na sucho). Niczego nie zmienia na dyskach. ===== */
+export type PelnyRole = 'neutral' | 'good' | 'collect' | 'exclude'
+export type PelnyKey = { disk: string; rel: string }
+export type PelnyAnalysis = {
+  disks: number; files: number; bytes: number; dupGroups: number; dupExtraFiles: number; dupExtraBytes: number
+  singleFiles: number; singleBytes: number; unchecked: number; cloud: number; special: number; dirs: number
+}
+export type PelnyDecisions = {
+  dirs: Record<string, { role: PelnyRole; name: string | null }>
+  targetDisk: string | null; destRoot: string; dedupe: boolean; backupMode: 'full' | 'index'; backupDisk: string | null
+}
+export type PelnyViolation = { code: string; message: string; step: number | null }
+export type PelnyPlan = {
+  version: number; moves: number; dups: number; notes: string[]; backupFiles: number; backupBytes: number
+  backupMode: 'full' | 'index'; backupDisk: string | null; violations: PelnyViolation[]
+}
+export type PelnyDry = {
+  ok: number; skipped: number; blocked: number; violations: PelnyViolation[]; steps: { i: number; status: string; why: string }[]
+  space: Record<string, [number, number | null]>; backupBytes: number; sidecars: number; warnings: string[]; canRun: boolean
+}
+export type PelnyView = {
+  stage: number; disks: string[]; analysis: PelnyAnalysis | null; decisions: PelnyDecisions
+  stale: { analysis: boolean; plan: boolean; dry: boolean }; plan: PelnyPlan | null; dry: PelnyDry | null; busy: boolean
+}
+export type PelnyDir = {
+  disk: string; dir: string; files: number; bytes: number; withCopy: number; unique: number; unchecked: number; cloud: number; hint: string
+  role: PelnyRole; name: string | null
+}
+export type PelnyStep = { i: number; kind: 'move' | 'dup'; src: PelnyKey; dst: PelnyKey | null; wit: PelnyKey | null; size: number; status: string; why: string }
+export const pelnyState = () => invoke<PelnyView>('pelny_state')
+export const pelnyStage = (stage: number) => invoke<PelnyView>('pelny_stage', { stage })
+export const pelnyAnalyze = (disks: string[]) => invoke<PelnyView>('pelny_analyze', { disks })
+export const pelnyDirs = (o: { query?: string; disk?: string; onlyCopies?: boolean; onlyDecided?: boolean; offset?: number; limit?: number }) =>
+  invoke<{ total: number; rows: PelnyDir[] }>('pelny_dirs', o)
+export const pelnySetDirs = (changes: { disk: string; dir: string; role: PelnyRole; name: string | null }[]) => invoke<PelnyView>('pelny_set_dirs', { changes })
+export const pelnyApplyHints = () => invoke<PelnyView>('pelny_apply_hints')
+export const pelnySetOptions = (options: { targetDisk: string | null; destRoot: string; dedupe: boolean; backupMode: 'full' | 'index'; backupDisk: string | null }) =>
+  invoke<PelnyView>('pelny_set_options', { options })
+export const pelnyBuild = () => invoke<PelnyView>('pelny_build')
+export const pelnySteps = (kind: string | null, offset = 0, limit = 50) => invoke<[number, PelnyStep[]]>('pelny_steps', { kind, offset, limit })
+export const pelnyDryRun = () => invoke<PelnyView>('pelny_dry_run')
+export const pelnyCancel = () => invoke<void>('pelny_cancel')
+export const pelnyReport = () => invoke<string>('pelny_report')
+export const pelnyReset = () => invoke<PelnyView>('pelny_reset')

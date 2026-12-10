@@ -441,6 +441,23 @@ impl Book {
         rows.collect::<Result<Vec<_>, _>>().map_err(e2s)
     }
 
+    /// Spis plików wskazanych dysków (do planowania porządków): wyświetlana ścieżka, rozmiar, czas, pełny SHA-256 (jeśli potwierdzony), zaślepka z chmury.
+    pub fn inventory(&self, disks: &[String]) -> Result<Vec<crate::pelny_core::FileRec>, String> {
+        let c = self.conn()?;
+        let mut out = Vec::new();
+        let mut st = c.prepare("SELECT disp, size, mtime, sha, cloud FROM files WHERE disk=?1 ORDER BY rel").map_err(e2s)?;
+        for d in disks {
+            let rows = st
+                .query_map([d], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, i64>(4)? != 0)))
+                .map_err(e2s)?;
+            for r in rows {
+                let (rel, size, mtime, sha, cloud) = r.map_err(e2s)?;
+                out.push(crate::pelny_core::FileRec { disk: d.clone(), rel, size, mtime, sha, cloud });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn summary(&self) -> Result<MapSummary, String> {
         let c = self.conn()?;
         let one = |sql: &str| -> Result<u64, String> { c.query_row(sql, [], |r| r.get::<_, i64>(0)).map(|x| x as u64).map_err(e2s) };
