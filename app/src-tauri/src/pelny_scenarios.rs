@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use crate::diskops_core::{hash_file, Ctl};
 use crate::pelny_core::*;
 
-const T0: i64 = 1_700_000_000;
-const MONTH: i64 = 30 * 86400;
+pub(crate) const T0: i64 = 1_700_000_000;
+pub(crate) const MONTH: i64 = 30 * 86400;
 
-fn blob(seed: u64, n: usize) -> Vec<u8> {
+pub(crate) fn blob(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     (0..n)
         .map(|_| {
@@ -23,38 +23,38 @@ fn blob(seed: u64, n: usize) -> Vec<u8> {
         .collect()
 }
 
-struct World {
-    base: PathBuf,
-    mounts: HashMap<String, PathBuf>,
-    free: HashMap<String, u64>,
+pub(crate) struct World {
+    pub(crate) base: PathBuf,
+    pub(crate) mounts: HashMap<String, PathBuf>,
+    pub(crate) free: HashMap<String, u64>,
 }
 
 impl World {
-    fn new(tag: &str) -> World {
+    pub(crate) fn new(tag: &str) -> World {
         let base = std::env::temp_dir().join(format!("fibo-pelny-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         World { base, mounts: HashMap::new(), free: HashMap::new() }
     }
-    fn disk(&mut self, id: &str) {
+    pub(crate) fn disk(&mut self, id: &str) {
         let p = self.base.join(id);
         fs::create_dir_all(&p).unwrap();
         self.mounts.insert(id.into(), p);
     }
-    fn put(&self, disk: &str, rel: &str, data: &[u8], mt: i64) {
+    pub(crate) fn put(&self, disk: &str, rel: &str, data: &[u8], mt: i64) {
         let p = abs(&self.mounts[disk], rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, data).unwrap();
         set_mtime(&p, mt);
     }
-    fn live(&self) -> FsLive {
+    pub(crate) fn live(&self) -> FsLive {
         FsLive { mounts: self.mounts.clone(), free: self.free.clone(), cloud: Box::new(|m| m.len() == 777) }
     }
-    fn connected(&self) -> HashSet<String> {
+    pub(crate) fn connected(&self) -> HashSet<String> {
         self.mounts.keys().cloned().collect()
     }
     /// Spis z prawdziwych plików (tak jak zrobiłaby to Księga): zaślepka (777 bajtów) bez SHA, kwarantanna i kopia zapasowa też widoczne.
-    fn inventory(&self) -> Inventory {
+    pub(crate) fn inventory(&self) -> Inventory {
         let mut v = vec![];
         for (d, m) in &self.mounts {
             walk(m, m, &mut |rel, p| {
@@ -69,7 +69,7 @@ impl World {
         Inventory::new(v)
     }
     /// Żywe treści (bez kwarantanny i kopii zapasowej).
-    fn live_contents(&self) -> HashSet<String> {
+    pub(crate) fn live_contents(&self) -> HashSet<String> {
         let mut s = HashSet::new();
         for f in self.inventory().files.iter().filter(|f| Inventory::countable(f)) {
             s.insert(f.sha.clone().unwrap());
@@ -78,7 +78,7 @@ impl World {
     }
 }
 
-fn set_mtime(p: &Path, t: i64) {
+pub(crate) fn set_mtime(p: &Path, t: i64) {
     let f = fs::OpenOptions::new().write(true).open(p).unwrap();
     f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64)).unwrap();
 }
@@ -96,7 +96,7 @@ fn walk(root: &Path, dir: &Path, f: &mut dyn FnMut(String, &Path)) {
 }
 
 /// Typowy świat: C (dysk z zachowanymi zdjęciami i zrzutem z telefonu), E (stare zdjęcia), K (dysk na kopie zapasowe).
-fn world(tag: &str) -> World {
+pub(crate) fn world(tag: &str) -> World {
     let mut w = World::new(tag);
     for d in ["C", "E", "K"] {
         w.disk(d);
@@ -111,7 +111,7 @@ fn world(tag: &str) -> World {
     w
 }
 
-fn decisions(w: &World) -> Decisions {
+pub(crate) fn decisions(w: &World) -> Decisions {
     let _ = w;
     let mut d = Decisions::default();
     d.dirs.insert(dir_key("C", "Foto/Londyn 2025"), DirDecision { role: Role::Good, name: None });
@@ -122,7 +122,7 @@ fn decisions(w: &World) -> Decisions {
     d
 }
 
-fn codes(v: &[Violation]) -> Vec<&str> {
+pub(crate) fn codes(v: &[Violation]) -> Vec<&str> {
     v.iter().map(|x| x.code.as_str()).collect()
 }
 
@@ -608,7 +608,7 @@ fn custom_names_and_months_are_used_and_sanitised() {
 
 /* ===== Przebiegi losowe: plan przyjęty przez kontrolę nigdy nie gubi treści ===== */
 
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

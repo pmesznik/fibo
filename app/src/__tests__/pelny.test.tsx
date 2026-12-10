@@ -8,6 +8,8 @@ const disks = [disk({}), disk({ id: 'ser:BBBB', name: 'Kopie', nowAt: 'G:\\' }),
 const analysis = { disks: 2, files: 2000, bytes: 8e11, dupGroups: 40, dupExtraFiles: 55, dupExtraBytes: 2e9, singleFiles: 900, singleBytes: 4e11, unchecked: 3, cloud: 2, special: 0, dirs: 7 }
 const baseView = { stage: 1, disks: [] as string[], analysis: null as any, decisions: { dirs: {}, targetDisk: null, destRoot: 'Porzadek', dedupe: true, backupMode: 'full', backupDisk: null }, stale: { analysis: false, plan: false, dry: false }, plan: null as any, dry: null as any, busy: false }
 let view: any = { ...baseView }
+const baseBackup = { running: false, paused: false, progress: null, outcome: null, ready: false, files: 3, done: 0, skipped: 0, halted: null, batch: null, canStart: true, whyNot: null }
+let backup: any = { ...baseBackup }
 const dir = { disk: 'ser:AAAA', dir: 'Telefon/DCIM', files: 100, bytes: 1e9, withCopy: 60, unique: 40, unchecked: 0, cloud: 0, hint: 'collect', role: 'neutral', name: null }
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }))
@@ -25,6 +27,9 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'pelny_build': view = { ...view, stage: 4, stale: { ...view.stale, plan: false }, plan: { version: 1, moves: 40, dups: 55, notes: [], backupFiles: 40, backupBytes: 1e9, backupMode: 'full', backupDisk: null, violations: [{ code: 'backup_no_disk', message: 'Nie wskazano dysku na kopię zapasową jedynych egzemplarzy.', step: null }] } }; return view
       case 'pelny_steps': return [1, [{ i: 0, kind: 'move', src: { disk: 'ser:AAAA', rel: 'Telefon/DCIM/a.jpg' }, dst: { disk: 'ser:AAAA', rel: 'Porzadek/2023-11/a.jpg' }, wit: null, size: 4e6, status: '', why: '' }]]
       case 'pelny_dry_run': view = { ...view, dry: { ok: 90, skipped: 3, blocked: 2, violations: [], steps: [], space: { 'ser:BBBB': [2e9, 1e12] }, backupBytes: 1e9, sidecars: 5, warnings: [], canRun: false } }; return view
+      case 'pelny_backup_state': return backup
+      case 'pelny_backup_start': backup = { ...backup, running: true, progress: { phase: 'copy', filesDone: 1, filesTotal: 3, bytesDone: 3e6, bytesTotal: 9e6, current: 'Telefon/DCIM/a.jpg' } }; return backup
+      case 'pelny_backup_control': if (args.cmd === 'pause') backup = { ...backup, paused: true }; return null
       case 'pelny_report': return 'RAPORT FIBO / Pełny porządek'
       default: return null
     }
@@ -32,7 +37,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: async () => null }))
 
-afterEach(() => { cleanup(); invoked.length = 0; view = { ...baseView } })
+afterEach(() => { cleanup(); invoked.length = 0; view = { ...baseView }; backup = { ...baseBackup } })
 
 describe('Pełny porządek (etapy 1-4)', () => {
   it('etap 1: odłączony dysk nie bierze udziału, analiza dostaje tylko zaznaczone dyski', async () => {
@@ -41,7 +46,7 @@ describe('Pełny porządek (etapy 1-4)', () => {
     await screen.findByText('Zdjęcia 2019')
     expect(screen.getByText('nie weźmie udziału')).toBeTruthy()
     expect((screen.getByLabelText('Użyj dysku Stary odłączony') as HTMLInputElement).disabled).toBe(true)
-    expect(screen.getByText(/niczego nie zmienia na dyskach/)).toBeTruthy()
+    expect(screen.getByText(/nie rusza ani nie usuwa Twoich zdjęć/)).toBeTruthy()
     const next = screen.getByRole('button', { name: 'Dalej: analiza' }) as HTMLButtonElement
     expect(next.disabled).toBe(true)
     fireEvent.click(screen.getByLabelText('Użyj dysku Zdjęcia 2019'))
@@ -78,5 +83,27 @@ describe('Pełny porządek (etapy 1-4)', () => {
     render(<PelnyPorzadek say={() => {}} />)
     await screen.findByText(/Księga dysków zmieniła się po tej analizie/)
     expect(screen.getAllByText('nieaktualny po zmianie').length).toBe(1)
+  })
+
+  it('etap 5: start kopii zapasowej pokazuje postęp, wstrzymanie i brak ruszania zdjęć', async () => {
+    view = { ...baseView, stage: 5, disks: ['ser:AAAA', 'ser:BBBB'], analysis, plan: { version: 1, moves: 40, dups: 55, notes: [], backupFiles: 3, backupBytes: 9e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText('Kopia zapasowa')
+    expect(screen.getByText(/Nie rusza ani nie usuwa Twoich zdjęć\. Kopie lądują w folderze/)).toBeTruthy()
+    fireEvent.click(await screen.findByRole('button', { name: 'Zacznij kopię zapasową' }))
+    await screen.findByText(/Kopiuję/)
+    expect(screen.getByText('Telefon/DCIM/a.jpg')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Wstrzymaj' }))
+    await waitFor(() => expect(invoked.some((i) => i.cmd === 'pelny_backup_control' && i.args.cmd === 'pause')).toBe(true))
+  })
+
+  it('etap 5: blokada, gdy plan nie przeszedł próby, wyłącza start', async () => {
+    backup = { ...baseBackup, canStart: false, whyNot: 'Najpierw zrób próbę na sucho (etap 4).' }
+    view = { ...baseView, stage: 5, disks: ['ser:AAAA'], analysis, plan: { version: 1, moves: 1, dups: 0, notes: [], backupFiles: 1, backupBytes: 1e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText(/Najpierw zrób próbę na sucho/)
+    expect((screen.getByRole('button', { name: 'Zacznij kopię zapasową' }) as HTMLButtonElement).disabled).toBe(true)
   })
 })

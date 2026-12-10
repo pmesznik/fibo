@@ -480,3 +480,16 @@ export const pelnyDryRun = () => invoke<PelnyView>('pelny_dry_run')
 export const pelnyCancel = () => invoke<void>('pelny_cancel')
 export const pelnyReport = () => invoke<string>('pelny_report')
 export const pelnyReset = () => invoke<PelnyView>('pelny_reset')
+
+export type PelnyBackupProgress = { phase: string; filesDone: number; filesTotal: number; bytesDone: number; bytesTotal: number; current: string }
+export type PelnyBackupOutcome =
+  | { kind: 'Done'; value: { copied: number; reused: number; skipped: PelnyKey[]; bytes: number } }
+  | { kind: 'Halted'; value: string }
+  | { kind: 'Cancelled' }
+export type PelnyBackup = {
+  running: boolean; paused: boolean; progress: PelnyBackupProgress | null; outcome: PelnyBackupOutcome | null; ready: boolean
+  files: number; done: number; skipped: number; halted: string | null; batch: string | null; canStart: boolean; whyNot: string | null
+}
+export const pelnyBackupState = () => invoke<PelnyBackup>('pelny_backup_state')
+export const pelnyBackupStart = () => invoke<PelnyBackup>('pelny_backup_start')
+export const pelnyBackupControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<void>('pelny_backup_control', { cmd })

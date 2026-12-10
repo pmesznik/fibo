@@ -15,11 +15,14 @@ use crate::book::{book, vols_for};
 use crate::book_core::Vols;
 use crate::diskops::sys;
 use crate::diskops_core::Ctl;
+use crate::pelny_exec::{self as exec, BackupOutcome, BackupProgress};
 use crate::pelny_core::{self as core, Analysis, BackupMode, DirDecision, DirStat, Decisions, DryReport, FsLive, Inventory, Plan, Role, Violation};
 
 static CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static BUSY: AtomicBool = AtomicBool::new(false);
 static W: Mutex<Option<Wizard>> = Mutex::new(None);
+static BCTL: OnceLock<Arc<Ctl>> = OnceLock::new();
+static BK: Mutex<BackupLive> = Mutex::new(BackupLive { running: false, paused: false, progress: None, outcome: None });
 
 fn ctl() -> Arc<Ctl> {
     CTL.get_or_init(|| Arc::new(Ctl::default())).clone()
@@ -38,6 +41,8 @@ struct Wizard {
     dry: Option<(u32, DryReport)>,
     /// Ostatni numer wersji planu (rośnie przy każdym budowaniu).
     plan_version: u32,
+    /// Partia kopii zapasowej i wersja planu, dla której powstała (wznowienie po restarcie programu).
+    run: Option<(String, u32)>,
 }
 
 struct Built {
@@ -56,6 +61,8 @@ struct Saved {
     decisions: Decisions,
     #[serde(default)]
     plan_version: u32,
+    #[serde(default)]
+    run: Option<(String, u32)>,
 }
 
 fn session_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -67,7 +74,7 @@ fn save(app: &AppHandle, w: &Wizard) {
     if let Some(d) = p.parent() {
         let _ = fs::create_dir_all(d);
     }
-    let s = Saved { stage: w.stage, disks: w.disks.clone(), decisions: w.decisions.clone(), plan_version: w.plan_version };
+    let s = Saved { stage: w.stage, disks: w.disks.clone(), decisions: w.decisions.clone(), plan_version: w.plan_version, run: w.run.clone() };
     if let Ok(t) = serde_json::to_string_pretty(&s) {
         let tmp = p.with_extension("json.tmp");
         if fs::write(&tmp, t).is_ok() {
@@ -178,7 +185,7 @@ fn ensure(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let saved: Saved = session_path(app).ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let mut w = Wizard { stage: saved.stage.max(1), disks: saved.disks.clone(), inv: Arc::new(Inventory::default()), analysis: None, stamp: String::new(), an_rev: 0, decisions: saved.decisions, dec_rev: 0, plan: None, dry: None, plan_version: saved.plan_version };
+    let mut w = Wizard { stage: saved.stage.max(1), disks: saved.disks.clone(), inv: Arc::new(Inventory::default()), analysis: None, stamp: String::new(), an_rev: 0, decisions: saved.decisions, dec_rev: 0, plan: None, dry: None, plan_version: saved.plan_version, run: saved.run };
     if !saved.disks.is_empty() && saved.stage >= 2 {
         if let Ok((inv, a, st)) = load(app, &saved.disks) {
             w.inv = Arc::new(inv);
@@ -212,7 +219,7 @@ pub async fn pelny_state(app: AppHandle) -> Result<View, String> {
 pub async fn pelny_stage(app: AppHandle, stage: u8) -> Result<View, String> {
     tauri::async_runtime::spawn_blocking(move || {
         with(&app, |w| {
-            w.stage = stage.clamp(1, 4);
+            w.stage = stage.clamp(1, 5);
             save(&app, w);
             Ok(view(&app, w))
         })
@@ -313,8 +320,8 @@ pub struct DirChange {
 pub async fn pelny_set_dirs(app: AppHandle, changes: Vec<DirChange>) -> Result<View, String> {
     tauri::async_runtime::spawn_blocking(move || {
         with(&app, |w| {
-            if BUSY.load(Ordering::SeqCst) {
-                return Err("Trwa próba na sucho. Poczekaj na jej koniec.".into());
+            if BUSY.load(Ordering::SeqCst) || backup_running() {
+                return Err("Trwa próba na sucho albo kopia zapasowa. Poczekaj na jej koniec albo ją przerwij.".into());
             }
             for c in changes {
                 let key = core::dir_key(&c.disk, &c.dir);
@@ -378,8 +385,8 @@ pub struct Options {
 pub async fn pelny_set_options(app: AppHandle, options: Options) -> Result<View, String> {
     tauri::async_runtime::spawn_blocking(move || {
         with(&app, |w| {
-            if BUSY.load(Ordering::SeqCst) {
-                return Err("Trwa próba na sucho. Poczekaj na jej koniec.".into());
+            if BUSY.load(Ordering::SeqCst) || backup_running() {
+                return Err("Trwa próba na sucho albo kopia zapasowa. Poczekaj na jej koniec albo ją przerwij.".into());
             }
             w.decisions.target_disk = options.target_disk.filter(|s| !s.is_empty());
             w.decisions.dest_root = core::clean_name(&options.dest_root);
@@ -403,6 +410,9 @@ pub async fn pelny_build(app: AppHandle) -> Result<View, String> {
         with(&app, |w| {
             if w.analysis.is_none() {
                 return Err("Najpierw wykonaj analizę".into());
+            }
+            if backup_running() {
+                return Err("Trwa kopia zapasowa. Poczekaj na jej koniec albo ją przerwij.".into());
             }
             w.plan_version += 1;
             let plan = core::build_plan(&w.inv, &w.decisions, w.plan_version);
@@ -531,4 +541,150 @@ pub async fn pelny_reset(app: AppHandle) -> Result<View, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/* ===== Kopia zapasowa (etap C) ===== */
+
+struct BackupLive {
+    running: bool,
+    paused: bool,
+    progress: Option<BackupProgress>,
+    outcome: Option<BackupOutcome>,
+}
+
+fn bctl() -> Arc<Ctl> {
+    BCTL.get_or_init(|| Arc::new(Ctl::default())).clone()
+}
+
+fn bk<R>(f: impl FnOnce(&mut BackupLive) -> R) -> R {
+    f(&mut BK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn backup_running() -> bool {
+    bk(|b| b.running)
+}
+
+fn journal_path(app: &AppHandle, batch: &str) -> Result<PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("pelny").join(format!("dziennik-{batch}.jsonl")))
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupView {
+    pub running: bool,
+    pub paused: bool,
+    pub progress: Option<BackupProgress>,
+    pub outcome: Option<BackupOutcome>,
+    /// Kopie zrobione i sprawdzone ponownie: można przejść do zmian (w następnym etapie).
+    pub ready: bool,
+    pub files: usize,
+    pub done: usize,
+    pub skipped: usize,
+    pub halted: Option<String>,
+    pub batch: Option<String>,
+    /// Czy aktualny plan jest gotowy do kopii (świeży, bez blokad, po udanej próbie na sucho).
+    pub can_start: bool,
+    pub why_not: Option<String>,
+}
+
+fn backup_view(app: &AppHandle) -> Result<BackupView, String> {
+    let (plan, batch, can, why) = with(app, |w| {
+        let v = view(app, w);
+        let why = match (&w.plan, &w.dry) {
+            (None, _) => Some("Najpierw zbuduj plan (etap 4).".to_string()),
+            (_, None) => Some("Najpierw zrób próbę na sucho (etap 4).".to_string()),
+            (Some(b), Some((ver, d))) => {
+                if v.stale.plan || *ver != b.plan.version {
+                    Some("Plan lub decyzje zmieniły się po próbie na sucho. Zbuduj plan i zrób próbę ponownie.".to_string())
+                } else if !b.violations.is_empty() || !d.can_run {
+                    Some("Plan nie przeszedł próby na sucho. Popraw decyzje.".to_string())
+                } else {
+                    None
+                }
+            }
+        };
+        let batch = w.run.as_ref().filter(|r| w.plan.as_ref().map_or(false, |b| b.plan.version == r.1)).map(|r| r.0.clone());
+        Ok((w.plan.as_ref().map(|b| b.plan.clone()), batch, why.is_none(), why))
+    })?;
+    let (running, paused, progress, outcome) = bk(|b| (b.running, b.paused, b.progress.clone(), b.outcome.clone()));
+    let (mut ready, mut files, mut done, mut skipped, mut halted) = (false, 0, 0, 0, None);
+    if let (Some(p), Some(bt)) = (&plan, &batch) {
+        let st = core::Journal::new(&journal_path(app, bt)?).state();
+        ready = exec::backup_ready(&st, p) && st.plan.as_ref().map_or(false, |sp| sp.version == p.version);
+        files = p.backup.files.len();
+        done = st.backup.values().filter(|s| **s == core::BackupState::Done).count();
+        skipped = st.backup.values().filter(|s| matches!(s, core::BackupState::Skip(_))).count();
+        halted = st.halted;
+    } else if let Some(p) = &plan {
+        files = p.backup.files.len();
+        ready = p.backup.mode == BackupMode::Index || p.backup.files.is_empty();
+    }
+    Ok(BackupView { running, paused, progress, outcome, ready, files, done, skipped, halted, batch, can_start: can && !running, why_not: why })
+}
+
+#[tauri::command]
+pub async fn pelny_backup_state(app: AppHandle) -> Result<BackupView, String> {
+    tauri::async_runtime::spawn_blocking(move || backup_view(&app)).await.map_err(|e| e.to_string())?
+}
+
+/// Start (albo wznowienie) kopii zapasowej jedynych egzemplarzy. Tylko dla planu świeżego, bez blokad i po udanej próbie na sucho.
+/// Kopia kopiuje pliki na wskazany dysk i sprawdza je SHA-256; plików źródłowych nie rusza.
+#[tauri::command]
+pub async fn pelny_backup_start(app: AppHandle) -> Result<BackupView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let v = backup_view(&app)?;
+        if v.running {
+            return Err("Kopia zapasowa już trwa".into());
+        }
+        if let Some(w) = v.why_not {
+            return Err(w);
+        }
+        let mounts = connected(&app)?;
+        let (plan, batch) = with(&app, |w| {
+            let b = w.plan.as_ref().ok_or("Najpierw zbuduj plan")?;
+            let reuse = w.run.as_ref().filter(|r| r.1 == b.plan.version).map(|r| r.0.clone());
+            let batch = reuse.unwrap_or_else(|| format!("{}", crate::diskops_core::now()));
+            w.run = Some((batch.clone(), b.plan.version));
+            save(&app, w);
+            Ok((b.plan.clone(), batch))
+        })?;
+        let jpath = journal_path(&app, &batch)?;
+        bctl().set(0);
+        bk(|b| *b = BackupLive { running: true, paused: false, progress: None, outcome: None });
+        std::thread::spawn(move || {
+            let free: HashMap<String, u64> = mounts.iter().filter_map(|(id, m)| sys::space(m).map(|s| (id.clone(), s.1))).collect();
+            let live = FsLive { mounts, free, cloud: Box::new(|md| crate::geo::cloud_only(md)) };
+            let journal = core::Journal::new(&jpath);
+            let progress = |p: &BackupProgress| bk(|b| b.progress = Some(p.clone()));
+            let hook = |_: &str| -> Result<(), String> { Ok(()) };
+            let c = bctl();
+            let out = exec::run_backup(&exec::Run { plan: &plan, batch: &batch, live: &live, journal: &journal, ctl: &c, progress: &progress, hook: &hook });
+            let outcome = out.unwrap_or_else(|e| BackupOutcome::Halted(e));
+            bk(|b| {
+                b.running = false;
+                b.paused = false;
+                b.outcome = Some(outcome);
+            });
+        });
+        backup_view(&app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn pelny_backup_control(cmd: String) {
+    let c = bctl();
+    match cmd.as_str() {
+        "pause" => {
+            c.set(1);
+            bk(|b| b.paused = true);
+        }
+        "resume" => {
+            c.set(0);
+            bk(|b| b.paused = false);
+        }
+        "cancel" => c.set(2),
+        _ => {}
+    }
 }
