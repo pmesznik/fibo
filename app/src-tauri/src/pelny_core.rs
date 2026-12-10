@@ -924,6 +924,8 @@ pub enum StepState {
     Copied,
     Done,
     Skip(String),
+    /// Krok cofnięty (nic nie zostało skasowane: nadmiar poszedł do kwarantanny).
+    Undone,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1036,6 +1038,7 @@ pub enum Resume {
 pub fn reconcile_move(prev: &StepState, o: &Observed) -> Resume {
     match prev {
         StepState::Done | StepState::Skip(_) => Resume::Done,
+        StepState::Undone => Resume::Redo,
         StepState::Intent | StepState::Copied => {
             if !o.src_exists && o.dst_exists_ok && (o.same_disk || o.q_exists) {
                 Resume::Done
@@ -1052,6 +1055,7 @@ pub fn reconcile_move(prev: &StepState, o: &Observed) -> Resume {
 pub fn reconcile_dup(prev: &StepState, o: &Observed) -> Resume {
     match prev {
         StepState::Done | StepState::Skip(_) => Resume::Done,
+        StepState::Undone => Resume::Redo,
         _ => {
             if !o.src_exists && o.q_exists {
                 Resume::Done

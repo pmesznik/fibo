@@ -1,0 +1,449 @@
+//! Scenariusze wykonania planu (etap D) na sztucznych dyskach: awaria w KAŻDYM punkcie, strażnik ostatniej kopii przed każdym krokiem,
+//! dowiązania, kolizje nazw z decyzją w trakcie, pauza i przerwanie, odłączony dysk, brak miejsca, cofanie (całe i częściowe), weryfikacja
+//! i losowe światy z psującymi plik użytkownikami. Główna zasada: żadna treść, która była żywa, nie przestaje być żywa.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::diskops_core::Ctl;
+use crate::pelny_core::*;
+use crate::pelny_exec::*;
+use crate::pelny_scenarios::*;
+
+fn nohook(_: &str) -> Result<(), String> {
+    Ok(())
+}
+fn noprog(_: &ExecProgress) {}
+fn nobprog(_: &BackupProgress) {}
+
+/// Plan + udana kopia zapasowa (warunek wykonania).
+fn prepared(w: &World) -> (Inventory, Plan, Journal) {
+    let inv = w.inventory();
+    let plan = build_plan(&inv, &decisions(w), 1);
+    let j = Journal::new(&w.base.join("d.jsonl"));
+    let live = w.live();
+    let out = run_backup(&Run { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &Ctl::default(), progress: &nobprog, hook: &nohook }).unwrap();
+    assert!(matches!(out, BackupOutcome::Done { .. }), "{out:?}");
+    (inv, plan, j)
+}
+
+fn exec_with(w: &World, plan: &Plan, j: &Journal, ctl: &Ctl, hook: &dyn Fn(&str) -> Result<(), String>) -> Result<ExecOutcome, String> {
+    let live = w.live();
+    let none = HashMap::new();
+    run_execute(&Exec { plan, batch: "B1", live: &live, journal: j, ctl, progress: &noprog, hook, batch_size: 2, excluded: &none })
+}
+
+fn run_ok(w: &World, plan: &Plan, j: &Journal) -> ExecOutcome {
+    exec_with(w, plan, j, &Ctl::default(), &nohook).unwrap()
+}
+
+/// Zbiór (dysk, ścieżka, sha) żywych plików (bez kwarantanny i kopii zapasowej).
+fn live_set(w: &World) -> HashSet<(String, String, String)> {
+    w.inventory().files.iter().filter(|f| Inventory::countable(f)).map(|f| (f.disk.clone(), f.rel.clone(), f.sha.clone().unwrap())).collect()
+}
+
+fn contents(w: &World) -> HashSet<String> {
+    w.live_contents()
+}
+
+fn quarantined(w: &World) -> usize {
+    w.inventory().files.iter().filter(|f| f.rel.split('/').next() == Some(QDIR)).count()
+}
+
+#[test]
+fn execution_moves_and_quarantines_and_conserves_everything() {
+    let w = world("x01");
+    let before = contents(&w);
+    let (_, plan, j) = prepared(&w);
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { skipped: 0, .. }), "{out:?}");
+    assert_eq!(contents(&w), before, "żadna treść nie zginęła");
+    let a = analyze(&w.inventory());
+    assert_eq!(a.dup_groups, 0, "duplikaty zniknęły z żywych");
+    assert_eq!(quarantined(&w), 4, "oryginały i duplikaty są w kwarantannie, nie skasowane");
+    // Przeniesione pliki leżą w uporządkowanych folderach.
+    let live = live_set(&w);
+    assert!(live.iter().any(|(d, r, _)| d == "E" && r.starts_with("Porzadek/2023-")));
+    let v = verify_run(&plan, "B1", &w.live(), &j, &Ctl::default());
+    assert!(v.problems.is_empty() && v.ok == v.checked && v.checked as usize == plan.steps.len(), "{v:?}");
+}
+
+#[test]
+fn execution_refuses_without_a_verified_backup() {
+    let w = world("x02");
+    let inv = w.inventory();
+    let plan = build_plan(&inv, &decisions(&w), 1);
+    let j = Journal::new(&w.base.join("d.jsonl"));
+    let before = live_set(&w);
+    let out = exec_with(&w, &plan, &j, &Ctl::default(), &nohook).unwrap();
+    assert!(matches!(out, ExecOutcome::Halted(ref m) if m.contains("kopię zapasową")), "{out:?}");
+    assert_eq!(live_set(&w), before, "nic nie ruszone");
+}
+
+#[test]
+fn crash_at_every_point_then_resume_gives_the_same_result_and_never_loses_content() {
+    let (total, reference) = {
+        let w = world("x03ref");
+        let (_, plan, j) = prepared(&w);
+        let n = Cell::new(0usize);
+        exec_with(&w, &plan, &j, &Ctl::default(), &|_| {
+            n.set(n.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        (n.get(), live_set(&w))
+    };
+    assert!(total >= 20, "{total}");
+    for crash_at in 1..=total {
+        let w = world(&format!("x03_{crash_at}"));
+        let before = contents(&w);
+        let (_, plan, j) = prepared(&w);
+        let n = Cell::new(0usize);
+        let r = exec_with(&w, &plan, &j, &Ctl::default(), &|p| {
+            n.set(n.get() + 1);
+            if n.get() == crash_at {
+                Err(format!("crash:{p}"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_err(), "punkt {crash_at}");
+        assert!(before.is_subset(&contents(&w)), "punkt {crash_at}: UTRATA treści w chwili awarii");
+        let out = run_ok(&w, &plan, &j);
+        assert!(matches!(out, ExecOutcome::Finished { .. }), "punkt {crash_at}: {out:?}");
+        assert_eq!(live_set(&w), reference, "punkt {crash_at}: wynik inny niż bez awarii");
+        assert!(before.is_subset(&contents(&w)), "punkt {crash_at}");
+        let v = verify_run(&plan, "B1", &w.live(), &j, &Ctl::default());
+        assert!(v.problems.is_empty(), "punkt {crash_at}: {v:?}");
+        assert!(w.inventory().files.iter().all(|f| !f.rel.ends_with(".fibo-part")), "punkt {crash_at}: resztki");
+    }
+}
+
+#[test]
+fn guard_skips_duplicate_when_the_kept_copy_changed_or_vanished() {
+    for what in ["changed", "deleted", "hardlink_replaced"] {
+        let w = world(&format!("x04{what}"));
+        let (_, plan, j) = prepared(&w);
+        let before = contents(&w);
+        // Kopia, która miała zostać (a.jpg w folderze „dobrym”), ginie albo zmienia zawartość PO analizie i kopii zapasowej.
+        let wit = plan.steps.iter().find(|s| s.kind == StepKind::Dup && s.src.rel == "Telefon/DCIM/a.jpg").unwrap().wit.clone().unwrap();
+        let wp = abs(&w.mounts[&wit.disk], &wit.rel);
+        match what {
+            "changed" => fs::write(&wp, blob(777, 3000)).unwrap(),
+            "deleted" => fs::remove_file(&wp).unwrap(),
+            _ => {
+                fs::remove_file(&wp).unwrap();
+                fs::hard_link(abs(&w.mounts["C"], "Telefon/DCIM/a.jpg"), &wp).unwrap();
+            }
+        }
+        let out = run_ok(&w, &plan, &j);
+        assert!(matches!(out, ExecOutcome::Finished { skipped, .. } if skipped >= 1), "{what}: {out:?}");
+        // Duplikat został (to ostatnia prawdziwa kopia tej treści), a stara treść „a” nadal jest żywa, o ile nie zniszczył jej sam użytkownik.
+        assert!(abs(&w.mounts["C"], "Telefon/DCIM/a.jpg").is_file() || abs(&w.mounts["C"], &format!("{QDIR}/B1/Telefon/DCIM/a.jpg")).is_file() == false, "{what}");
+        let now_c = contents(&w);
+        let lost: Vec<_> = before.difference(&now_c).collect();
+        if what == "changed" || what == "deleted" {
+            assert!(lost.len() <= 1, "{what}: poza treścią zniszczoną przez użytkownika nic nie zginęło: {lost:?}");
+        } else {
+            assert!(lost.is_empty(), "{what}: {lost:?}");
+        }
+        assert!(abs(&w.mounts["C"], "Telefon/DCIM/a.jpg").is_file(), "{what}: duplikat z ostatnią żywą kopią zostaje na miejscu");
+    }
+}
+
+#[test]
+fn collision_asks_a_question_then_resumes_with_rename_and_dedupes_against_the_new_name() {
+    let w = world("x05");
+    let (_, plan, j) = prepared(&w);
+    // Zajmujemy miejsce docelowe przeniesienia d.jpg innym plikiem (np. synchronizacja w tle).
+    let m = plan.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with("d.jpg")).unwrap();
+    let d = m.dst.clone().unwrap();
+    w.put(&d.disk, &d.rel, &blob(9999, 500), T0);
+    let out = run_ok(&w, &plan, &j);
+    let step = match out {
+        ExecOutcome::Decision { step, ref what, .. } => {
+            assert_eq!(what, "kolizja");
+            step
+        }
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(step, m.i);
+    assert!(abs(&w.mounts["C"], "Telefon/DCIM/d.jpg").is_file(), "niczego nie ruszono bez odpowiedzi");
+    // Odpowiedź „dla wszystkich takich”: zapisz pod nową nazwą.
+    j.append(&Rec::Decision { i: usize::MAX, what: "kolizja".into(), ans: "rename".into(), at: 1 }).unwrap();
+    let before = contents(&w);
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { renamed: 1, .. }), "{out:?}");
+    assert!(before.is_subset(&contents(&w)));
+    assert!(abs(&w.mounts[&d.disk], &d.rel).is_file(), "cudzy plik nietknięty");
+    let ren = d.rel.replace("d.jpg", "d (2).jpg");
+    assert!(abs(&w.mounts[&d.disk], &ren).is_file(), "nowa nazwa: {ren}");
+    assert!(verify_run(&plan, "B1", &w.live(), &j, &Ctl::default()).problems.is_empty());
+}
+
+#[test]
+fn collision_skip_decision_leaves_the_file_in_place() {
+    let w = world("x05b");
+    let (_, plan, j) = prepared(&w);
+    let m = plan.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with("d.jpg")).unwrap();
+    let d = m.dst.clone().unwrap();
+    w.put(&d.disk, &d.rel, &blob(9999, 500), T0);
+    assert!(matches!(run_ok(&w, &plan, &j), ExecOutcome::Decision { .. }));
+    j.append(&Rec::Decision { i: m.i, what: "kolizja".into(), ans: "skip".into(), at: 1 }).unwrap();
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { skipped: 1, .. }), "{out:?}");
+    assert!(abs(&w.mounts["C"], "Telefon/DCIM/d.jpg").is_file());
+}
+
+#[test]
+fn pause_boundary_cancel_and_resume() {
+    let w = world("x06");
+    let (_, plan, j) = prepared(&w);
+    let before = contents(&w);
+    let ctl = Ctl::default();
+    let live = w.live();
+    let none = HashMap::new();
+    let prog = |p: &ExecProgress| {
+        if p.done == 2 {
+            ctl.set(2);
+        }
+    };
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &ctl, progress: &prog, hook: &nohook, batch_size: 2, excluded: &none }).unwrap();
+    assert_eq!(out, ExecOutcome::Cancelled);
+    assert!(before.is_subset(&contents(&w)));
+    ctl.set(0);
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { .. }), "{out:?}");
+    assert_eq!(analyze(&w.inventory()).dup_groups, 0);
+}
+
+/// Dysk znika w środku pracy, potem wraca.
+struct Flaky {
+    inner: FsLive,
+    off: Cell<Option<String>>,
+}
+impl Live for Flaky {
+    fn mount(&self, d: &str) -> Option<PathBuf> {
+        if self.off.take_clone().as_deref() == Some(d) {
+            return None;
+        }
+        self.inner.mount(d)
+    }
+    fn free(&self, d: &str) -> Option<u64> {
+        self.inner.free(d)
+    }
+    fn cloud_only(&self, p: &Path) -> bool {
+        self.inner.cloud_only(p)
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        self.inner.same_file(a, b)
+    }
+}
+trait TakeClone {
+    fn take_clone(&self) -> Option<String>;
+}
+impl TakeClone for Cell<Option<String>> {
+    fn take_clone(&self) -> Option<String> {
+        let v = self.take();
+        self.set(v.clone());
+        v
+    }
+}
+
+#[test]
+fn disk_unplugged_mid_run_halts_and_resumes_without_loss() {
+    let w = world("x07");
+    let (_, plan, j) = prepared(&w);
+    let before = contents(&w);
+    let fl = Flaky { inner: w.live(), off: Cell::new(None) };
+    let none = HashMap::new();
+    let count = Cell::new(0);
+    let hook = |p: &str| -> Result<(), String> {
+        if p == "after_quarantine" {
+            count.set(count.get() + 1);
+            if count.get() == 2 {
+                fl.off.set(Some("E".into()));
+            }
+        }
+        Ok(())
+    };
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &hook, batch_size: 2, excluded: &none }).unwrap();
+    assert!(matches!(out, ExecOutcome::Halted(_)), "{out:?}");
+    assert!(before.is_subset(&contents(&w)));
+    fl.off.set(None);
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 2, excluded: &none }).unwrap();
+    assert!(matches!(out, ExecOutcome::Finished { .. }), "{out:?}");
+    assert_eq!(analyze(&w.inventory()).dup_groups, 0);
+}
+
+#[test]
+fn no_space_halts_the_step_and_resumes_after_freeing() {
+    let mut w = world("x08");
+    let (_, plan, j) = prepared(&w);
+    let before = contents(&w);
+    w.free.insert("E".into(), 100);
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Halted(ref m) if m.contains("miejsca")), "{out:?}");
+    assert!(before.is_subset(&contents(&w)));
+    w.free.insert("E".into(), 1 << 40);
+    assert!(matches!(run_ok(&w, &plan, &j), ExecOutcome::Finished { .. }));
+}
+
+#[test]
+fn file_changed_after_analysis_is_skipped_and_reported() {
+    let w = world("x09");
+    let (_, plan, j) = prepared(&w);
+    let before = live_set(&w);
+    w.put("C", "Telefon/DCIM/IMG_5.jpg", &blob(31337, 3100), T0 + 9 * MONTH);
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { skipped, .. } if skipped >= 1), "{out:?}");
+    assert!(abs(&w.mounts["C"], "Telefon/DCIM/IMG_5.jpg").is_file(), "zmieniony plik nie został ruszony");
+    assert!(before.len() > 0);
+}
+
+#[test]
+fn undo_restores_the_original_layout_and_never_deletes() {
+    let w = world("x10");
+    let original = live_set(&w);
+    let (_, plan, j) = prepared(&w);
+    assert!(matches!(run_ok(&w, &plan, &j), ExecOutcome::Finished { .. }));
+    assert_ne!(live_set(&w), original);
+    let rep = undo_run(&plan, "B1", &w.live(), &j, &Ctl::default(), None).unwrap();
+    assert!(rep.problems.is_empty(), "{rep:?}");
+    assert_eq!(rep.restored as usize, plan.steps.len());
+    assert_eq!(live_set(&w), original, "stan sprzed porządków przywrócony co do pliku");
+    // Nowe egzemplarze nie zostały skasowane, tylko odłożone do kwarantanny cofnięcia.
+    assert!(w.inventory().files.iter().any(|f| f.rel.contains("B1_cofniecie")));
+}
+
+#[test]
+fn partial_undo_and_edited_file_are_handled_without_loss() {
+    let w = world("x11");
+    let original = contents(&w);
+    let (_, plan, j) = prepared(&w);
+    assert!(matches!(run_ok(&w, &plan, &j), ExecOutcome::Finished { .. }));
+    // Użytkownik edytuje przeniesiony plik, dopiero potem Cofnij.
+    let mv = plan.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with("d.jpg")).unwrap();
+    let d = mv.dst.clone().unwrap();
+    let dp = abs(&w.mounts[&d.disk], &d.rel);
+    fs::write(&dp, blob(4321, 3000)).unwrap();
+    let rep = undo_run(&plan, "B1", &w.live(), &j, &Ctl::default(), None).unwrap();
+    assert!(rep.problems.iter().any(|p| p.contains("zmieniony")), "{rep:?}");
+    assert!(dp.is_file(), "zmieniony plik zostaje");
+    assert!(original.is_subset(&contents(&w)), "oryginały wróciły");
+    // Częściowe cofnięcie jednego kroku.
+    let w2 = world("x11b");
+    let (_, plan2, j2) = prepared(&w2);
+    run_ok(&w2, &plan2, &j2);
+    let one: HashSet<usize> = [plan2.steps.iter().find(|s| s.kind == StepKind::Dup).unwrap().i].into_iter().collect();
+    let rep = undo_run(&plan2, "B1", &w2.live(), &j2, &Ctl::default(), Some(&one)).unwrap();
+    assert_eq!(rep.restored, 1);
+}
+
+#[test]
+fn verification_names_a_missing_file() {
+    let w = world("x12");
+    let (_, plan, j) = prepared(&w);
+    run_ok(&w, &plan, &j);
+    let mv = plan.steps.iter().find(|s| s.kind == StepKind::Move).unwrap();
+    let d = mv.dst.clone().unwrap();
+    fs::remove_file(abs(&w.mounts[&d.disk], &d.rel)).unwrap();
+    let v = verify_run(&plan, "B1", &w.live(), &j, &Ctl::default());
+    assert_eq!(v.problems.len(), 1, "{v:?}");
+    assert!(v.problems[0].contains(&d.rel));
+}
+
+#[test]
+fn excluded_steps_are_skipped_with_a_reason() {
+    let w = world("x13");
+    let (_, plan, j) = prepared(&w);
+    let mv = plan.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with("d.jpg")).unwrap();
+    let mut ex = HashMap::new();
+    ex.insert(mv.i, "zdjęcie jest w bibliotece FIBO".to_string());
+    let live = w.live();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 5, excluded: &ex }).unwrap();
+    assert!(matches!(out, ExecOutcome::Finished { skipped: 1, .. }), "{out:?}");
+    assert!(abs(&w.mounts["C"], "Telefon/DCIM/d.jpg").is_file());
+    let st = j.state();
+    assert!(matches!(st.steps.get(&mv.i), Some(StepState::Skip(r)) if r.contains("bibliotece")));
+}
+
+#[test]
+fn fuzz_execution_with_crashes_and_hostile_edits_never_loses_content() {
+    let mut rng = Rng(777);
+    for round in 0..60 {
+        let mut w = World::new(&format!("xf{round}"));
+        for d in ["C", "E", "K"] {
+            w.disk(d);
+        }
+        let dirs = ["Foto/Londyn", "Telefon/DCIM", "Rok/2020", "Inne", "Stare"];
+        for _ in 0..(6 + rng.below(10)) {
+            let d = ["C", "E"][rng.below(2) as usize];
+            let dir = dirs[rng.below(5) as usize];
+            let name = ["a", "b", "IMG_1", "img_1", "D"][rng.below(5) as usize].to_string() + [".jpg", ".JPG"][rng.below(2) as usize];
+            w.put(d, &format!("{dir}/{name}"), &blob(rng.below(6), 400 + rng.below(3) as usize * 700), T0 + rng.below(5) as i64 * MONTH);
+        }
+        let inv = w.inventory();
+        let mut dec = Decisions::default();
+        dec.backup_disk = Some("K".into());
+        dec.target_disk = [None, Some("E".to_string()), Some("C".to_string())][rng.below(3) as usize].clone();
+        for dk in ["C", "E"] {
+            for dir in dirs {
+                let role = [Role::Neutral, Role::Good, Role::Collect, Role::Exclude][rng.below(4) as usize];
+                dec.dirs.insert(dir_key(dk, dir), DirDecision { role, name: None });
+            }
+        }
+        let plan = build_plan(&inv, &dec, 1);
+        if !check_plan(&inv, &plan, &w.connected()).is_empty() {
+            continue;
+        }
+        let j = Journal::new(&w.base.join("d.jsonl"));
+        let live = w.live();
+        let b = run_backup(&Run { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &Ctl::default(), progress: &nobprog, hook: &nohook }).unwrap();
+        assert!(matches!(b, BackupOutcome::Done { .. }), "round {round}: {b:?}");
+        // Użytkownik psuje plik po kopii zapasowej (zmiana zawartości albo usunięcie świadka).
+        let mut destroyed: HashSet<String> = HashSet::new();
+        if rng.below(2) == 0 {
+            let files: Vec<FileRec> = inv.files.iter().filter(|f| Inventory::countable(f)).cloned().collect();
+            let f = &files[rng.below(files.len() as u64) as usize];
+            let p = abs(&w.mounts[&f.disk], &f.rel);
+            // Nie niszczymy jedynego egzemplarza treści (to byłaby strata użytkownika, nie programu): tylko zmieniamy plik mający kopię.
+            let copies = inv.groups()[f.sha.as_ref().unwrap()].len();
+            if copies >= 2 {
+                if rng.below(2) == 0 {
+                    fs::write(&p, blob(5000 + rng.below(50), 450)).unwrap();
+                } else {
+                    fs::remove_file(&p).unwrap();
+                }
+            } else {
+                destroyed.insert(f.sha.clone().unwrap());
+            }
+        }
+        let before = w.live_contents();
+        // Awaria w losowym punkcie, potem wznowienie.
+        let crash_at = 1 + rng.below(40) as usize;
+        let n = Cell::new(0usize);
+        let r = exec_with(&w, &plan, &j, &Ctl::default(), &|_| {
+            n.set(n.get() + 1);
+            if n.get() == crash_at {
+                Err("crash".into())
+            } else {
+                Ok(())
+            }
+        });
+        let mid = w.live_contents();
+        // Treści, które człowiek już zniszczył przed uruchomieniem, nie liczą się; reszta musi przeżyć także awarię.
+        let orig: HashSet<String> = inv.files.iter().filter(|f| Inventory::countable(f)).map(|f| f.sha.clone().unwrap()).collect();
+        let _ = destroyed;
+        let need: HashSet<String> = orig.intersection(&before).cloned().collect();
+        assert!(need.is_subset(&mid), "round {round}: UTRATA w chwili awarii");
+        if r.is_err() {
+            let out = run_ok(&w, &plan, &j);
+            assert!(matches!(out, ExecOutcome::Finished { .. } | ExecOutcome::Decision { .. }), "round {round}: {out:?}");
+        }
+        assert!(need.is_subset(&w.live_contents()), "round {round}: UTRATA po wykonaniu planu");
+        let _ = fs::remove_dir_all(&w.base);
+    }
+}

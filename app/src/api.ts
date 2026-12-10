@@ -493,3 +493,22 @@ export type PelnyBackup = {
 export const pelnyBackupState = () => invoke<PelnyBackup>('pelny_backup_state')
 export const pelnyBackupStart = () => invoke<PelnyBackup>('pelny_backup_start')
 export const pelnyBackupControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<void>('pelny_backup_control', { cmd })
+
+export type PelnyExecProgress = { phase: string; done: number; total: number; bytesDone: number; bytesTotal: number; current: string; batch: number }
+export type PelnyExecOutcome =
+  | { kind: 'Finished'; value: { done: number; skipped: number; renamed: number } }
+  | { kind: 'Halted'; value: string }
+  | { kind: 'Cancelled' }
+  | { kind: 'Decision'; value: { step: number; what: string; detail: string } }
+export type PelnyExec = {
+  running: boolean; paused: boolean; progress: PelnyExecProgress | null; outcome: PelnyExecOutcome | null; canStart: boolean; whyNot: string | null
+  total: number; done: number; skipped: number; undone: number; finished: boolean; decision: { step: number; what: string; detail: string } | null
+  librarySkipped: number; verify: { checked: number; ok: number; problems: string[] } | null; undo: { restored: number; problems: string[] } | null
+  skipReasons: [string, number][]
+}
+export const pelnyExecState = () => invoke<PelnyExec>('pelny_exec_state')
+export const pelnyExecStart = () => invoke<PelnyExec>('pelny_exec_start')
+export const pelnyExecControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<void>('pelny_exec_control', { cmd })
+export const pelnyExecDecide = (what: string, answer: 'skip' | 'rename', all: boolean, step: number | null) => invoke<PelnyExec>('pelny_exec_decide', { what, answer, all, step })
+export const pelnyVerify = () => invoke<PelnyExec>('pelny_verify')
+export const pelnyUndo = (only: number[] | null = null) => invoke<PelnyExec>('pelny_undo', { only })

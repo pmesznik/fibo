@@ -10,6 +10,8 @@ const baseView = { stage: 1, disks: [] as string[], analysis: null as any, decis
 let view: any = { ...baseView }
 const baseBackup = { running: false, paused: false, progress: null, outcome: null, ready: false, files: 3, done: 0, skipped: 0, halted: null, batch: null, canStart: true, whyNot: null }
 let backup: any = { ...baseBackup }
+const baseExec = { running: false, paused: false, progress: null, outcome: null, canStart: true, whyNot: null, total: 10, done: 0, skipped: 0, undone: 0, finished: false, decision: null, librarySkipped: 0, verify: null, undo: null, skipReasons: [] }
+let exec: any = { ...baseExec }
 const dir = { disk: 'ser:AAAA', dir: 'Telefon/DCIM', files: 100, bytes: 1e9, withCopy: 60, unique: 40, unchecked: 0, cloud: 0, hint: 'collect', role: 'neutral', name: null }
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }))
@@ -30,6 +32,11 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'pelny_backup_state': return backup
       case 'pelny_backup_start': backup = { ...backup, running: true, progress: { phase: 'copy', filesDone: 1, filesTotal: 3, bytesDone: 3e6, bytesTotal: 9e6, current: 'Telefon/DCIM/a.jpg' } }; return backup
       case 'pelny_backup_control': if (args.cmd === 'pause') backup = { ...backup, paused: true }; return null
+      case 'pelny_exec_state': return exec
+      case 'pelny_exec_start': exec = { ...exec, running: true, progress: { phase: 'run', done: 3, total: 10, bytesDone: 0, bytesTotal: 0, current: 'Telefon/DCIM/d.jpg', batch: 0 } }; return exec
+      case 'pelny_exec_decide': exec = { ...exec, decision: null, outcome: null }; return exec
+      case 'pelny_verify': exec = { ...exec, verify: { checked: 10, ok: 9, problems: ['„Porzadek/2023-11/a.jpg”: brak żywego egzemplarza o właściwej zawartości'] } }; return exec
+      case 'pelny_undo': exec = { ...exec, undo: { restored: 10, problems: [] } }; return exec
       case 'pelny_report': return 'RAPORT FIBO / Pełny porządek'
       default: return null
     }
@@ -37,7 +44,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: async () => null }))
 
-afterEach(() => { cleanup(); invoked.length = 0; view = { ...baseView }; backup = { ...baseBackup } })
+afterEach(() => { cleanup(); invoked.length = 0; view = { ...baseView }; backup = { ...baseBackup }; exec = { ...baseExec } })
 
 describe('Pełny porządek (etapy 1-4)', () => {
   it('etap 1: odłączony dysk nie bierze udziału, analiza dostaje tylko zaznaczone dyski', async () => {
@@ -46,7 +53,7 @@ describe('Pełny porządek (etapy 1-4)', () => {
     await screen.findByText('Zdjęcia 2019')
     expect(screen.getByText('nie weźmie udziału')).toBeTruthy()
     expect((screen.getByLabelText('Użyj dysku Stary odłączony') as HTMLInputElement).disabled).toBe(true)
-    expect(screen.getByText(/nie rusza ani nie usuwa Twoich zdjęć/)).toBeTruthy()
+    expect(screen.getByText(/dopiero w etapie 6/)).toBeTruthy()
     const next = screen.getByRole('button', { name: 'Dalej: analiza' }) as HTMLButtonElement
     expect(next.disabled).toBe(true)
     fireEvent.click(screen.getByLabelText('Użyj dysku Zdjęcia 2019'))
@@ -105,5 +112,41 @@ describe('Pełny porządek (etapy 1-4)', () => {
     render(<PelnyPorzadek say={() => {}} />)
     await screen.findByText(/Najpierw zrób próbę na sucho/)
     expect((screen.getByRole('button', { name: 'Zacznij kopię zapasową' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('etap 6: start wymaga potwierdzenia, pokazuje postęp i pytanie o kolizję z odpowiedzią „dla wszystkich”', async () => {
+    const plan = { version: 1, moves: 4, dups: 6, notes: [], backupFiles: 1, backupBytes: 1e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] }
+    view = { ...baseView, stage: 6, disks: ['ser:AAAA'], analysis, plan }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText('Wykonanie')
+    expect(screen.getByText(/Nic nie jest kasowane/)).toBeTruthy()
+    const start = (await screen.findByRole('button', { name: 'Zacznij wykonanie' })) as HTMLButtonElement
+    expect(start.disabled).toBe(true)
+    fireEvent.click(screen.getByLabelText(/Rozumiem: pliki zostaną przeniesione/))
+    expect(start.disabled).toBe(false)
+    fireEvent.click(start)
+    await screen.findByText(/krok 3 z 10/)
+    cleanup()
+    exec = { ...baseExec, decision: { step: 2, what: 'kolizja', detail: 'Miejsce „Porzadek/a.jpg” jest już zajęte.' }, outcome: { kind: 'Decision', value: { step: 2, what: 'kolizja', detail: 'x' } } }
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText(/Program pyta:/)
+    fireEvent.click(screen.getByLabelText(/dla wszystkich takich/))
+    fireEvent.click(screen.getByRole('button', { name: 'Zapisz pod nową nazwą' }))
+    await waitFor(() => expect(invoked.find((i) => i.cmd === 'pelny_exec_decide')?.args).toEqual({ what: 'kolizja', answer: 'rename', all: true, step: 2 }))
+  })
+
+  it('etap 7: weryfikacja wymienia problemy, a cofnięcie wymaga potwierdzenia', async () => {
+    exec = { ...baseExec, done: 10, finished: true }
+    view = { ...baseView, stage: 7, disks: ['ser:AAAA'], analysis, plan: { version: 1, moves: 4, dups: 6, notes: [], backupFiles: 1, backupBytes: 1e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Sprawdź wynik (SHA-256)' }))
+    await screen.findByText(/Sprawdzono 10 kroków, w porządku 9/)
+    expect(screen.getByText(/brak żywego egzemplarza/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Cofnij porządki' }))
+    expect(invoked.some((i) => i.cmd === 'pelny_undo')).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Tak, cofnij wszystko' }))
+    await screen.findByText(/Cofnięto 10 kroków/)
   })
 })
