@@ -448,6 +448,8 @@ export type PelnyAnalysis = {
 export type PelnyDecisions = {
   dirs: Record<string, { role: PelnyRole; name: string | null }>
   targetDisk: string | null; destRoot: string; dedupe: boolean; backupMode: 'full' | 'index'; backupDisk: string | null; trips?: boolean
+  /** Odznaczone kroki: „dysk|ścieżka” pliku, który zostaje na miejscu. */
+  skip?: string[]
 }
 export type PelnyViolation = { code: string; message: string; step: number | null }
 export type PelnyPlan = {
@@ -476,6 +478,7 @@ export const pelnySetDirs = (changes: { disk: string; dir: string; role: PelnyRo
 export const pelnyApplyHints = () => invoke<PelnyView>('pelny_apply_hints')
 export const pelnySetOptions = (options: { targetDisk: string | null; destRoot: string; dedupe: boolean; backupMode: 'full' | 'index'; backupDisk: string | null; trips?: boolean }) =>
   invoke<PelnyView>('pelny_set_options', { options })
+export const pelnySetSkip = (files: [string, string][], skip: boolean) => invoke<PelnyView>('pelny_set_skip', { files, skip })
 export const pelnyBuild = () => invoke<PelnyView>('pelny_build')
 export const pelnySteps = (kind: string | null, offset = 0, limit = 50) => invoke<[number, PelnyStep[]]>('pelny_steps', { kind, offset, limit })
 export const pelnyDryRun = () => invoke<PelnyView>('pelny_dry_run')

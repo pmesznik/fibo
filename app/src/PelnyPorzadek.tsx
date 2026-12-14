@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { runQuick } from './pelnyQuick'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
-  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
+  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetSkip, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
   type BookDisk, type BookEvent, type PelnyBackup, type PelnyEmptyRow, type PelnySweep, type PelnyExec, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
 } from './api'
 
@@ -252,7 +252,18 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
           <p style={{ margin: '8px 0 0' }}><b>{dry.canRun ? 'Plan przeszedł próbę. Po dodaniu wykonania będzie można go uruchomić.' : 'Plan nie przeszedł próby: popraw decyzje i zbuduj go ponownie.'}</b></p>
         </div>
       )}
-      {p && <StepList view={view} names={names} />}
+      {p && <StepList view={view} names={names} onSkip={async (files, skip) => { const v = await run('Aktualizuję plan…', async () => { await pelnySetSkip(files, skip); return pelnyBuild() }); apply(v) }} />}
+      {p && (view.decisions.skip?.length ?? 0) > 0 && (
+        <div className="sec">
+          <h3>Pominięte przez Ciebie ({view.decisions.skip!.length})</h3>
+          <p className="muted" style={{ fontSize: 13, margin: '0 0 6px' }}>Te pliki zostają dokładnie tam, gdzie są: nie zostaną przeniesione ani odłożone do kwarantanny.</p>
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+            {view.decisions.skip!.slice(0, 200).map((k) => { const [disk, ...rest] = k.split('|'); const rel = rest.join('|'); return (
+              <li key={k} style={{ display: 'flex', gap: 8, alignItems: 'center' }}><bdi className="mono" style={{ fontSize: 13 }}>{names(disk)}: {rel}</bdi><button disabled={!!busy} onClick={async () => { const v = await run('Aktualizuję plan…', async () => { await pelnySetSkip([[disk, rel]], false); return pelnyBuild() }); apply(v) }}>Przywróć do planu</button></li>
+            ) })}
+          </ul>
+        </div>
+      )}
     </>
   )
 
@@ -353,7 +364,7 @@ function DirTable({ view, disks, onView, onErr, onlyCopiesDefault }: { view: Pel
   )
 }
 
-function StepList({ view, names }: { view: PelnyView; names: (id: string | null) => string }) {
+function StepList({ view, names, onSkip }: { view: PelnyView; names: (id: string | null) => string; onSkip: (files: [string, string][], skip: boolean) => void }) {
   const [kind, setKind] = useState<string>('')
   const [steps, setSteps] = useState<PelnyStep[]>([])
   const [total, setTotal] = useState(0)
@@ -367,7 +378,7 @@ function StepList({ view, names }: { view: PelnyView; names: (id: string | null)
     <div className="sec">
       <h3>Kroki planu</h3>
       <label>Pokaż: <select aria-label="Rodzaj kroków" value={kind} onChange={(e) => setKind(e.target.value)}><option value="">wszystkie</option><option value="move">przeniesienia</option><option value="dup">duplikaty do kwarantanny</option></select></label>
-      <table style={{ marginTop: 8 }}><thead><tr><th>Co</th><th>Skąd</th><th>Dokąd / co zostaje</th><th className="n">Rozmiar</th><th></th></tr></thead>
+      <table style={{ marginTop: 8 }}><thead><tr><th>Co</th><th>Skąd</th><th>Dokąd / co zostaje</th><th className="n">Rozmiar</th><th></th><th>Wykonać?</th></tr></thead>
         <tbody>
           {steps.map((s) => (
             <tr key={s.i}>
@@ -376,6 +387,7 @@ function StepList({ view, names }: { view: PelnyView; names: (id: string | null)
               <td>{s.kind === 'move' && s.dst ? <><bdi className="mono">{s.dst.rel}</bdi><div className="muted" style={{ fontSize: 12 }}>{names(s.dst.disk)}</div></> : s.wit ? <>zostaje: <bdi className="mono">{s.wit.rel}</bdi><div className="muted" style={{ fontSize: 12 }}>{names(s.wit.disk)}</div></> : null}</td>
               <td className="n">{size(s.size)}</td>
               <td>{s.status && <span className={`chip sm ${s.status === 'ok' ? 'ok' : 'warn'}`} title={s.why}>{s.status === 'ok' ? 'ok' : s.status === 'skip' ? 'pominięty' : 'zablokowany'}</span>}{s.why && <div className="muted" style={{ fontSize: 12 }}>{s.why}</div>}</td>
+              <td><input type="checkbox" aria-label={`Wykonaj krok dla ${s.src.rel}`} checked disabled={s.status === 'blocked'} onChange={() => onSkip([[s.src.disk, s.src.rel]], true)} /></td>
             </tr>
           ))}
         </tbody></table>

@@ -834,3 +834,59 @@ fn content_hints_mark_bulk_dirs_regardless_of_name() {
     assert!(content_hints(&few, &names, &to_dir).is_empty());
     assert_eq!(sample_even(&(0..200).collect::<Vec<_>>(), 60).len(), 60);
 }
+
+#[test]
+fn user_can_skip_single_steps_and_the_plan_stays_valid() {
+    let w = world("skip1");
+    let inv = w.inventory();
+    let conn = w.connected();
+    let d0 = decisions(&w);
+    let full = build_plan(&inv, &d0, 1);
+    let mv = full.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with("IMG_5.jpg")).unwrap().clone();
+    let dup = full.steps.iter().find(|s| s.kind == StepKind::Dup).unwrap().clone();
+    // Odznaczone przeniesienie: plik zostaje na miejscu, a plan nadal przechodzi kontrolę.
+    let mut d = d0.clone();
+    d.skip.insert(format!("{}|{}", mv.src.disk, mv.src.rel));
+    let p = build_plan(&inv, &d, 2);
+    assert!(!p.steps.iter().any(|s| s.src == mv.src), "pominięte przeniesienie nie ma kroku");
+    assert_eq!(p.steps.len(), full.steps.len() - 1);
+    assert!(check_plan(&inv, &p, &conn).is_empty());
+    // Odznaczony duplikat: zostaje w miejscu, reszta bez zmian.
+    let mut d2 = d0.clone();
+    d2.skip.insert(format!("{}|{}", dup.src.disk, dup.src.rel));
+    let p2 = build_plan(&inv, &d2, 3);
+    assert!(!p2.steps.iter().any(|s| s.src == dup.src));
+    assert_eq!(p2.steps.len(), full.steps.len() - 1);
+    assert!(check_plan(&inv, &p2, &conn).is_empty());
+    // Odznaczony „zbierany” egzemplarz z duplikatem: duplikat dostaje za świadka plik, który zostaje na miejscu (nie nieistniejący cel).
+    let k = full.steps.iter().find(|s| s.kind == StepKind::Move && full.steps.iter().any(|x| x.kind == StepKind::Dup && x.wit == s.dst)).cloned();
+    if let Some(m) = k {
+        let mut d3 = d0.clone();
+        d3.skip.insert(format!("{}|{}", m.src.disk, m.src.rel));
+        let p3 = build_plan(&inv, &d3, 4);
+        assert!(check_plan(&inv, &p3, &conn).is_empty(), "{:?}", check_plan(&inv, &p3, &conn));
+        assert!(p3.steps.iter().filter(|s| s.kind == StepKind::Dup).all(|s| s.wit.as_ref() != m.dst.as_ref()), "świadek nie może być nieistniejącym celem pominiętego przeniesienia");
+    }
+    let _ = fs::remove_dir_all(&w.base);
+}
+
+#[test]
+fn skipping_the_collected_copy_makes_the_other_copy_witness_the_original() {
+    let w = world("skip2");
+    w.put("C", "Telefon/DCIM/z.jpg", &blob(77, 3000), T0 + MONTH);
+    w.put("E", "Stare/z.jpg", &blob(77, 3000), T0 + MONTH);
+    let inv = w.inventory();
+    let conn = w.connected();
+    let d0 = decisions(&w);
+    let full = build_plan(&inv, &d0, 1);
+    let m = full.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with("z.jpg")).cloned().expect("jedno z dwóch z.jpg jest przenoszone");
+    let dup = full.steps.iter().find(|s| s.kind == StepKind::Dup && s.wit == m.dst).cloned().expect("drugie jest duplikatem ze świadkiem = cel przeniesienia");
+    let mut d = d0.clone();
+    d.skip.insert(format!("{}|{}", m.src.disk, m.src.rel));
+    let p = build_plan(&inv, &d, 2);
+    assert!(!p.steps.iter().any(|s| s.src == m.src));
+    let d2 = p.steps.iter().find(|s| s.src == dup.src).expect("duplikat nadal jest w planie");
+    assert_eq!(d2.wit.as_ref(), Some(&m.src), "świadkiem jest plik, który został na miejscu");
+    assert!(check_plan(&inv, &p, &conn).is_empty(), "{:?}", check_plan(&inv, &p, &conn));
+    let _ = fs::remove_dir_all(&w.base);
+}
