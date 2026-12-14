@@ -38,6 +38,8 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'pelny_exec_decide': exec = { ...exec, decision: null, outcome: null }; return exec
       case 'pelny_verify': exec = { ...exec, verify: { checked: 10, ok: 9, problems: ['„Porzadek/2023-11/a.jpg”: brak żywego egzemplarza o właściwej zawartości'] } }; return exec
       case 'pelny_undo': exec = { ...exec, undo: { restored: 10, problems: [] } }; return exec
+      case 'pelny_empty_list': return [{ disk: 'ser:AAAA', rel: 'Telefon/DCIM/2019', path: 'E:\\Telefon\\DCIM\\2019' }, { disk: 'ser:AAAA', rel: 'Telefon/Stare', path: 'E:\\Telefon\\Stare' }]
+      case 'pelny_empty_clean': return { removed: args.dirs.length, skipped: [] }
       case 'pelny_report': return 'RAPORT FIBO / Pełny porządek'
       default: return null
     }
@@ -163,5 +165,21 @@ describe('Pełny porządek (etapy 1-4)', () => {
     fireEvent.click(box)
     await waitFor(() => expect(invoked.find((i) => i.cmd === 'pelny_set_options')?.args.options.trips).toBe(true))
     await waitFor(() => expect((screen.getByLabelText('Foldery wyjazdów') as HTMLInputElement).checked).toBe(true))
+  })
+
+  it('etap 7: puste foldery najpierw tylko lista, usuwa dopiero kliknięcie i tylko zaznaczone', async () => {
+    exec = { ...baseExec, done: 10, finished: true }
+    view = { ...baseView, stage: 7, disks: ['ser:AAAA'], analysis, plan: { version: 1, moves: 4, dups: 6, notes: [], backupFiles: 1, backupBytes: 1e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    const show = await screen.findByRole('button', { name: 'Pokaż puste foldery' })
+    await waitFor(() => expect((show as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(show)
+    await screen.findByLabelText(/Usuń pusty folder E:\\Telefon\\Stare/)
+    expect(invoked.some((i) => i.cmd === 'pelny_empty_clean')).toBe(false)
+    fireEvent.click(screen.getByLabelText(/Usuń pusty folder E:\\Telefon\\Stare/))
+    fireEvent.click(screen.getByRole('button', { name: 'Usuń zaznaczone do Kosza' }))
+    await screen.findByText(/Usunięto puste foldery: 1/)
+    expect(invoked.find((i) => i.cmd === 'pelny_empty_clean')?.args).toEqual({ dirs: [['ser:AAAA', 'Telefon/DCIM/2019']] })
   })
 })

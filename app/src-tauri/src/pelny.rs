@@ -15,6 +15,7 @@ use crate::book::{book, vols_for};
 use crate::book_core::Vols;
 use crate::diskops::sys;
 use crate::diskops_core::Ctl;
+use crate::pelny_empty::{self as empty, SweepReport};
 use crate::pelny_exec::{self as exec, BackupOutcome, BackupProgress, ExecOutcome, ExecProgress, UndoReport, VerifyReport};
 use crate::pelny_core::{self as core, Analysis, BackupMode, DirDecision, DirStat, Decisions, DryReport, FsLive, Inventory, Plan, Role, Violation};
 
@@ -1072,6 +1073,76 @@ pub async fn pelny_undo(app: AppHandle, only: Option<Vec<usize>>) -> Result<Exec
             e.verify = None;
         });
         exec_view(&app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* ===== Puste foldery po porządkach ===== */
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyRow {
+    pub disk: String,
+    pub rel: String,
+    pub path: String,
+}
+
+/// Foldery z decyzją „zachowaj” albo „wyklucz” nigdy nie są sprzątane, nawet jeśli są puste.
+fn empty_protect(dec: &Decisions) -> HashSet<core::Key> {
+    dec.dirs
+        .iter()
+        .filter(|(_, d)| matches!(d.role, Role::Good | Role::Exclude))
+        .filter_map(|(k, _)| k.split_once('|').map(|(disk, dir)| core::Key::new(disk, dir)))
+        .collect()
+}
+
+fn empty_candidates(app: &AppHandle) -> Result<(Vec<core::Key>, FsLive), String> {
+    let mounts = connected(app)?;
+    let (plan, prot) = with(app, |w| {
+        let b = w.plan.as_ref().ok_or("Brak planu")?;
+        Ok((b.plan.clone(), empty_protect(&w.decisions)))
+    })?;
+    let live = FsLive { mounts, free: HashMap::new(), cloud: Box::new(|md| crate::geo::cloud_only(md)) };
+    Ok((empty::empty_dirs(&plan, &live, &prot), live))
+}
+
+/// Lista pustych folderów, które po wykonaniu planu można posprzątać. Tylko odczyt.
+#[tauri::command]
+pub async fn pelny_empty_list(app: AppHandle) -> Result<Vec<EmptyRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (list, live) = empty_candidates(&app)?;
+        Ok(list
+            .into_iter()
+            .filter_map(|k| {
+                let m = core::Live::mount(&live, &k.disk)?;
+                Some(EmptyRow { path: core::abs(&m, &k.rel).display().to_string(), disk: k.disk, rel: k.rel })
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Usuń WYBRANE puste foldery (do Kosza; na dysku sieciowym zwykłe usunięcie pustego folderu). Interfejsowi nie ufamy: lista jest liczona od nowa,
+/// a usuwane jest tylko to, co jest jednocześnie na świeżej liście i na liście wybranej przez użytkownika.
+#[tauri::command]
+pub async fn pelny_empty_clean(app: AppHandle, dirs: Vec<(String, String)>) -> Result<SweepReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if exec_running() || backup_running() {
+            return Err("Trwa inna operacja".to_string());
+        }
+        let (list, live) = empty_candidates(&app)?;
+        let want: HashSet<(String, String)> = dirs.into_iter().collect();
+        let chosen: Vec<core::Key> = list.into_iter().filter(|k| want.contains(&(k.disk.clone(), k.rel.clone()))).collect();
+        let remover = |p: &std::path::Path| -> Result<(), String> {
+            let kind = sys::kind(&crate::diskops_core::volume_root(p));
+            if !matches!(kind, crate::diskops_core::DriveKind::Network) && trash::delete(p).is_ok() {
+                return Ok(());
+            }
+            empty::remove_empty_tree(p)
+        };
+        Ok(empty::remove_empty(&chosen, &live, &remover))
     })
     .await
     .map_err(|e| e.to_string())?
