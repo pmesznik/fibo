@@ -2833,7 +2833,7 @@ fn trash_photos(state: State<'_, AppState>, ids: Vec<i64>, confirm: Option<Strin
 pub(crate) fn release_to_bin(p: &str) -> Result<(), String> {
     let path = Path::new(p);
     let fixed = diskops::sys::kind(&diskops_core::volume_root(path)) == diskops_core::DriveKind::Fixed;
-    diskops_core::release_file(path, fixed, &|f| trash::delete(f).map_err(|e| e.to_string()))
+    diskops_core::release_file(path, fixed, &|p| trash::delete(p).map_err(|e| e.to_string()))
 }
 
 fn trash_photos_core(state: &AppState, ids: Vec<i64>, confirm: Option<String>, del: &dyn Fn(&str) -> Result<(), String>) -> Result<usize, String> {
