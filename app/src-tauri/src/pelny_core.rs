@@ -213,6 +213,82 @@ pub fn analyze(inv: &Inventory) -> Analysis {
     a
 }
 
+/* ===== Gdzie są kopie (podgląd folderu) ===== */
+
+/// Inny folder, w którym leżą kopie plików z oglądanego folderu.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyPlace {
+    pub disk: String,
+    pub dir: String,
+    /// Ile plików z oglądanego folderu ma kopię właśnie tu.
+    pub files: u64,
+    pub bytes: u64,
+    /// Wg planu: pliki z oglądanego folderu, które pójdą do kwarantanny (kopia zostaje tu).
+    pub quarantine_here: u64,
+    /// Wg planu: pliki z tamtego folderu, które pójdą do kwarantanny (kopia zostaje w oglądanym folderze).
+    pub quarantine_there: u64,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CopySample {
+    pub name: String,
+    pub size: u64,
+    /// Pełne miejsca kopii: (dysk, ścieżka).
+    pub others: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirCopies {
+    pub files_with_copy: u64,
+    pub places: Vec<CopyPlace>,
+    pub samples: Vec<CopySample>,
+    pub plan_known: bool,
+}
+
+/// Gdzie leżą kopie plików z folderu: foldery z liczbą plików i bajtów (największe najpierw), próbka plików z pełnymi ścieżkami kopii i, gdy jest plan, co z tego pójdzie do kwarantanny.
+pub fn dir_copies(inv: &Inventory, plan: Option<&Plan>, disk: &str, dir: &str, max_places: usize, max_samples: usize) -> DirCopies {
+    let groups = inv.groups();
+    let mut out = DirCopies { plan_known: plan.is_some(), ..Default::default() };
+    let mut places: BTreeMap<(String, String), CopyPlace> = BTreeMap::new();
+    let mut here: Vec<&FileRec> = inv.files.iter().filter(|f| f.disk == disk && f.key().dir() == dir && Inventory::countable(f)).collect();
+    here.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let quarantined: HashMap<Key, Option<Key>> = plan.map(|p| p.steps.iter().filter(|s| s.kind == StepKind::Dup).map(|s| (s.src.clone(), s.wit.clone())).collect()).unwrap_or_default();
+    for f in here {
+        let g = &groups[f.sha.as_ref().unwrap()];
+        if g.len() < 2 {
+            continue;
+        }
+        out.files_with_copy += 1;
+        let others: Vec<&&FileRec> = g.iter().filter(|o| o.key() != f.key()).collect();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for o in &others {
+            let k = (o.disk.clone(), o.key().dir());
+            if seen.insert(k.clone()) {
+                let e = places.entry(k.clone()).or_insert_with(|| CopyPlace { disk: k.0.clone(), dir: k.1.clone(), ..Default::default() });
+                e.files += 1;
+                e.bytes += f.size;
+                if quarantined.contains_key(&f.key()) {
+                    e.quarantine_here += 1;
+                }
+            }
+            if quarantined.contains_key(&o.key()) {
+                places.get_mut(&(o.disk.clone(), o.key().dir())).map(|e| e.quarantine_there += 1);
+            }
+        }
+        if out.samples.len() < max_samples {
+            out.samples.push(CopySample { name: f.key().name().to_string(), size: f.size, others: others.iter().map(|o| (o.disk.clone(), o.rel.clone())).collect() });
+        }
+    }
+    let mut v: Vec<CopyPlace> = places.into_values().collect();
+    v.sort_by(|a, b| b.files.cmp(&a.files).then(a.disk.cmp(&b.disk)).then(a.dir.cmp(&b.dir)));
+    v.truncate(max_places);
+    out.places = v;
+    out
+}
+
 /* ===== Decyzje (etap 3) ===== */
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]

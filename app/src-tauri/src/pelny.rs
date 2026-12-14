@@ -342,6 +342,19 @@ pub async fn pelny_dirs(app: AppHandle, query: Option<String>, disk: Option<Stri
     .map_err(|e| e.to_string())?
 }
 
+/// Gdzie leżą kopie plików z folderu (foldery i dyski, próbka pełnych ścieżek) i, gdy plan jest aktualny, co z tego pójdzie do kwarantanny. Tylko odczyt z analizy.
+#[tauri::command]
+pub async fn pelny_dir_copies(app: AppHandle, disk: String, dir: String) -> Result<core::DirCopies, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        with(&app, |w| {
+            let plan = w.plan.as_ref().filter(|b| b.dec_rev == w.dec_rev && b.an_rev == w.an_rev).map(|b| b.plan.clone());
+            Ok(core::dir_copies(&w.inv, plan.as_deref(), &disk, &dir, 12, 5))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DirChange {

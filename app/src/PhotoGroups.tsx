@@ -109,8 +109,8 @@ export function PhotoGroups({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'e
         <p className="muted">Wskaż cały dysk albo kilka folderów (też dysk sieciowy lub pCloud). Pliki „tylko w chmurze” są pomijane, żeby nie pobierać ich po cichu.</p>
         {roots.map((r) => <div key={r} className="mono" style={{ display: 'flex', gap: 10, alignItems: 'center', padding: '4px 0' }}><span style={{ flex: 1 }}><bdi>{r}</bdi></span><button onClick={() => setRoots((x) => x.filter((y) => y !== r))} aria-label={`Usuń ${r}`}>Usuń</button></div>)}
         <div style={{ display: 'flex', gap: 10, marginTop: 8 }}>
-          <button onClick={addRoot} disabled={scanning}>Dodaj dysk lub folder</button>
-          <button className="primary" style={{ width: 'auto' }} disabled={!roots.length || scanning} onClick={start}>Skanuj i oceń katalogi</button>
+          <button title="Dodaje dysk lub folder do listy do przejrzenia. Niczego nie czyta ani nie zmienia." onClick={addRoot} disabled={scanning}>Dodaj dysk lub folder</button>
+          <button className="primary" title="Czyta zdjęcia (data, miejsce) z listy powyżej i ocenia katalogi. Tylko odczyt, nic nie jest przenoszone ani zmieniane." style={{ width: 'auto' }} disabled={!roots.length || scanning} onClick={start}>Skanuj i oceń katalogi</button>
           {res && !scanning && <button onClick={() => setStep(2)}>Wróć do wyniku</button>}
         </div>
       </div>
@@ -135,7 +135,7 @@ export function PhotoGroups({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'e
           <button disabled={!filter} onClick={() => excl(shownDirs.map((d) => d.path), false)}>Skanuj pokazane</button>
         </div>
         <table style={{ width: '100%', marginTop: 10, fontSize: 14 }}>
-          <thead><tr><th align="left">Katalog</th><th align="right">Zdjęć</th><th align="left">Ocena</th><th align="left">Wybór</th></tr></thead>
+          <thead><tr><th align="left">Katalog</th><th align="right" title="Liczba zdjęć w tym katalogu">Zdjęć w katalogu</th><th align="left" title="Czy katalog jest już dobrze podpisany, zbiorczy czy niejasny">Ocena katalogu</th><th align="left" title="Czy katalog bierze udział w propozycjach">Czy brać pod uwagę</th></tr></thead>
           <tbody>
             {shownDirs.slice(0, 300).map((d) => (
               <tr key={d.path}>
@@ -143,8 +143,8 @@ export function PhotoGroups({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'e
                 <td align="right">{fmt(d.n)}</td>
                 <td><span className={`chip sm ${d.kind === 'good' ? 'ok' : d.kind === 'bulk' ? 'warn' : ''}`}>{KIND[d.kind]}</span></td>
                 <td>
-                  <button className={d.excluded ? '' : 'primary'} style={{ width: 'auto' }} aria-pressed={!d.excluded} onClick={() => excl([d.path], false)}>Skanuj</button>{' '}
-                  <button aria-pressed={d.excluded} className={d.excluded ? 'hook' : ''} onClick={() => excl([d.path], true)}>Wyklucz</button>{' '}
+                  <button className={d.excluded ? '' : 'primary'} title="Ten katalog weźmie udział w proponowaniu grup miejsce i data. Nic nie jest zmieniane na dysku." style={{ width: 'auto' }} aria-pressed={!d.excluded} onClick={() => excl([d.path], false)}>Skanuj</button>{' '}
+                  <button aria-pressed={d.excluded} className={d.excluded ? 'hook' : ''} title="Ten katalog zostaje poza propozycjami i nie będzie ruszany." onClick={() => excl([d.path], true)}>Wyklucz</button>{' '}
                   <button title="Cała gałąź tego katalogu" onClick={() => excl(subtree(dirs, d.path), !d.excluded)}>{d.excluded ? 'Skanuj gałąź' : 'Wyklucz gałąź'}</button>
                 </td>
               </tr>
@@ -173,7 +173,7 @@ export function PhotoGroups({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'e
         <div>
           <div style={{ display: 'flex', gap: 10, marginBottom: 8, alignItems: 'center' }}>
             <span className="muted">Zaznaczone do połączenia: {marked.size}</span>
-            <button disabled={marked.size < 2} onClick={() => run(() => geoMerge([...marked]))}>Połącz zaznaczone</button>
+            <button title="Łączy zaznaczone propozycje w jedną grupę. Zmienia tylko propozycję w programie, nie pliki." disabled={marked.size < 2} onClick={() => run(() => geoMerge([...marked]))}>Połącz zaznaczone</button>
           </div>
           {res.groups.length === 0 && <div className="verdict warn"><span style={{ fontSize: 22 }}>…</span><div><b>Brak propozycji.</b><div className="muted">Zmniejsz minimum zdjęć, skróć przerwę albo oddaj więcej katalogów do skanu.</div></div></div>}
           {res.groups.map((g) => (

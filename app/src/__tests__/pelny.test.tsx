@@ -28,6 +28,7 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'pelny_proposals': return [{ auto: '2025-07-12 - 2025-07-16 Split', name: view.decisions.folderNames?.['2025-07-12 - 2025-07-16 Split'] ?? '2025-07-12 - 2025-07-16 Split', files: 28, year: false, sample: ['x/a.jpg'] }, { auto: '2024', name: '2024', files: 10, year: true, sample: ['x/b.jpg'] }]
       case 'pelny_set_folder_name': view = { ...view, decisions: { ...view.decisions, folderNames: args.name ? { [args.auto]: args.name } : {} } }; return view
       case 'pelny_stage': view = { ...view, stage: args.stage }; return view
+      case 'pelny_dir_copies': return { filesWithCopy: 60, planKnown: !!view.plan, places: [{ disk: 'ser:BBBB', dir: 'Foto/Londyn 2025', files: 55, bytes: 3.4e9, quarantineHere: 55, quarantineThere: 0 }], samples: [{ name: 'a.jpg', size: 4e6, others: [['ser:BBBB', 'Foto/Londyn 2025/a.jpg']] }] }
       case 'pelny_dirs': return { total: 1, rows: [{ ...dir, role: view.decisions.dirs['ser:AAAA|Telefon/DCIM']?.role ?? 'neutral' }] }
       case 'pelny_set_dirs': view = { ...view, decisions: { ...view.decisions, dirs: { 'ser:AAAA|Telefon/DCIM': { role: args.changes[0].role, name: null } } }, stale: { ...view.stale, plan: !!view.plan } }; return view
       case 'pelny_build': view = { ...view, stage: 4, stale: { ...view.stale, plan: false }, plan: { version: 1, moves: 40, dups: 55, notes: [], backupFiles: 40, backupBytes: 1e9, backupMode: 'full', backupDisk: null, violations: [{ code: 'backup_no_disk', message: 'Nie wskazano dysku na kopię zapasową jedynych egzemplarzy.', step: null }] } }; return view
@@ -106,6 +107,34 @@ describe('Pełny porządek (etapy 1-4)', () => {
     expect(((await screen.findByLabelText('Decyzja dla Telefon/DCIM')) as HTMLSelectElement).value).toBe('collect')
   })
 
+  it('analiza: „Gdzie są kopie” pokazuje dysk, folder, liczbę plików i pełną ścieżkę kopii, a tabela ma opisane kolumny', async () => {
+    view = { ...baseView, stage: 2, disks: ['ser:AAAA', 'ser:BBBB'], analysis }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText('Analiza')
+    expect(await screen.findByText('Z kopią gdzie indziej')).toBeTruthy()
+    expect(screen.getByText('Plików w folderze')).toBeTruthy()
+    expect(screen.getByText('Bez kopii')).toBeTruthy()
+    fireEvent.click(await screen.findByRole('button', { name: /Gdzie są kopie plików z Telefon\/DCIM/ }))
+    await screen.findByText(/55 \(3,4 GB\)/)
+    expect(screen.getAllByText(/Foto\/Londyn 2025/).length).toBeGreaterThan(0)
+    expect(screen.getByText(/Foto\/Londyn 2025\/a\.jpg/)).toBeTruthy()
+    expect(screen.getByText(/Plan jeszcze nie jest zbudowany/)).toBeTruthy()
+  })
+
+  it('każdy etap mówi, co się dzieje, co zrobi następny krok i czy coś zostanie zmienione', async () => {
+    for (const st of [1, 2, 3]) {
+      view = { ...baseView, stage: st, disks: ['ser:AAAA'], analysis: st > 1 ? analysis : null }
+      const { PelnyPorzadek } = await import('../PelnyPorzadek')
+      const r = render(<PelnyPorzadek say={() => {}} />)
+      const g = await screen.findByLabelText('Co dzieje się na tym etapie')
+      expect(g.textContent).toMatch(/Co się teraz dzieje/)
+      expect(g.textContent).toMatch(/Co zrobi następny krok/)
+      expect(g.textContent).toMatch(/Nic na dyskach nie zostanie zmienione/)
+      r.unmount()
+    }
+  })
+
   it('nieaktualna analiza i plan są oznaczone w pasku etapów', async () => {
     view = { ...baseView, stage: 2, disks: ['ser:AAAA'], analysis, stale: { analysis: true, plan: false, dry: false } }
     const { PelnyPorzadek } = await import('../PelnyPorzadek')
@@ -142,7 +171,7 @@ describe('Pełny porządek (etapy 1-4)', () => {
     const { PelnyPorzadek } = await import('../PelnyPorzadek')
     render(<PelnyPorzadek say={() => {}} />)
     await screen.findByText('Wykonanie')
-    expect(screen.getByText(/Nic nie jest kasowane/)).toBeTruthy()
+    expect(screen.getAllByText(/Nic nie jest kasowane/).length).toBeGreaterThan(0)
     const start = (await screen.findByRole('button', { name: 'Zacznij wykonanie' })) as HTMLButtonElement
     expect(start.disabled).toBe(true)
     fireEvent.click(screen.getByLabelText(/Rozumiem: pliki zostaną przeniesione/))
