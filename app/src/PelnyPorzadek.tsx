@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
+import { runQuick } from './pelnyQuick'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
   pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
@@ -28,6 +29,8 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   const [rep, setRep] = useState('')
   const [repSaved, setRepSaved] = useState('')
   const [resetAsk, setResetAsk] = useState(false)
+  const [quickStep, setQuickStep] = useState('')
+  const [quickNote, setQuickNote] = useState('')
   const alive = useRef(true)
 
   const names = (id: string | null) => (id ? disks.find((d) => d.id === id)?.name ?? id : '')
@@ -57,6 +60,25 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   const analyze = async () => {
     const v = await run('Analizuję spis dysków…', () => pelnyAnalyze([...pick]))
     apply(v)
+  }
+
+  // „Jedno kliknięcie”: tylko skan, analiza i plan (odczyt). Wykonanie, kopia zapasowa i usuwanie pozostają osobnymi, jawnymi krokami.
+  const quick = async () => {
+    setErr(''); setQuickNote(''); setBusy('Jedno kliknięcie…')
+    try {
+      const r = await runQuick({
+        disks: () => bookDisks(),
+        scan: async (roots) => { let fin: () => void = () => {}; const done = new Promise<void>((res) => { fin = res }); const un = await listen('book-done', () => fin()); try { await bookScan(roots, false); await done } finally { un() } },
+        analyze: (ids) => pelnyAnalyze(ids),
+        hints: () => pelnyApplyHints(),
+        options: (o) => pelnySetOptions(o),
+        build: () => pelnyBuild(),
+        dry: () => pelnyDryRun(),
+      }, setQuickStep)
+      if (r.ok) { apply(r.view); setQuickNote('Plan gotowy. Nic nie zostało zmienione na dyskach. Przejrzyj plan, a dopiero potem przejdź do kopii zapasowej i wykonania.') }
+      else setErr(r.reason)
+      await reloadDisks()
+    } catch (e) { setErr(String(e)) } finally { setQuickStep(''); if (alive.current) setBusy('') }
   }
 
   const copyText = async (text: string) => {
@@ -89,6 +111,13 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
     <>
       <div className="head"><div><h1 className="h1">Pełny porządek</h1><p className="sub">Wybierz dyski, które mają wziąć udział. Kopie na dyskach odłączonych nie są ruszane i nie liczą się jako kopie (nie da się ich sprawdzić).</p></div></div>
       {banner}
+      <div className="sec" style={{ borderColor: 'var(--accent)' }}>
+        <b>Jedno kliknięcie</b>
+        <p className="muted" style={{ margin: '4px 0 8px', fontSize: 13 }}>Program zeskanuje wszystkie podłączone dyski, znajdzie duplikaty i foldery zbiorcze, zaproponuje wyjazdy, wydarzenia i foldery lat i zrobi próbę na sucho. Tylko odczyt i plan: nic nie jest przenoszone, kopiowane ani usuwane, dopóki sam tego nie zatwierdzisz w kolejnych etapach.</p>
+        <button className="hook" disabled={!!busy || !!scan || online.length === 0} onClick={quick}>Przeanalizuj wszystko i przygotuj plan</button>
+        {quickStep && <span className="muted" role="status" style={{ marginLeft: 10, fontSize: 13 }}>{quickStep}</span>}
+        {quickNote && <p role="status" style={{ margin: '8px 0 0' }}>{quickNote}</p>}
+      </div>
       {disks.length === 0 && <div className="sec"><b>Księga dysków jest pusta.</b><p className="muted" style={{ margin: '6px 0 0' }}>Zeskanuj dyski w zakładce „Księga dysków” albo przyciskiem poniżej, gdy dysk jest podłączony.</p></div>}
       <div style={{ display: 'grid', gap: 12 }}>
         {disks.map((d) => (
