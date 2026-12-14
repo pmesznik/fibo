@@ -736,20 +736,67 @@ fn exec_running() -> bool {
     ex(|e| e.running)
 }
 
-/// Kroki, których nie ruszamy, bo zdjęcie jest w bibliotece FIBO (opisy, tagi, twarze, albumy wskazują jego ścieżkę; poprawianie biblioteki to osobny etap).
+/// Kroki, których nie ruszamy. Zdjęcie z biblioteki FIBO można PRZENIEŚĆ (biblioteka dostaje nową ścieżkę, opisy, tagi, twarze i albumy zostają), ale:
+/// nie do miejsca poza folderami biblioteki (następne skanowanie uznałoby je za zgubione), nie z/do zablokowanego folderu,
+/// i nie wolno odłożyć go do kwarantanny jako duplikatu (wiersz w bibliotece wskazywałby brakujący plik).
 fn library_excluded(app: &AppHandle, plan: &Plan, mounts: &HashMap<String, PathBuf>) -> HashMap<usize, String> {
     let mut out = HashMap::new();
     let state = app.state::<crate::AppState>();
     let Ok(conn) = state.db.lock() else { return out };
+    let roots: Vec<String> = conn
+        .prepare("SELECT path FROM roots")
+        .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0)).map(|it| it.filter_map(Result::ok).collect()))
+        .unwrap_or_default();
     let Ok(mut st) = conn.prepare("SELECT 1 FROM photos WHERE path = ?1 COLLATE NOCASE LIMIT 1") else { return out };
+    let under_root = |p: &str| {
+        let pl = p.to_lowercase().replace('\\', "/");
+        roots.iter().any(|r| {
+            let rl = r.to_lowercase().replace('\\', "/");
+            let rl = rl.trim_end_matches('/');
+            pl == rl || pl.starts_with(&format!("{rl}/"))
+        })
+    };
+    let locked = |p: &str| crate::locks::ensure_unlocked(&conn, std::path::Path::new(p)).is_err();
     for s in &plan.steps {
         let Some(m) = mounts.get(&s.src.disk) else { continue };
         let p = core::abs(m, &s.src.rel).display().to_string();
-        if st.exists([p]).unwrap_or(false) {
-            out.insert(s.i, "zdjęcie jest w bibliotece FIBO: jego opisy i albumy wskazują dotychczasową ścieżkę, więc na razie go nie ruszamy".to_string());
+        if !st.exists([p.clone()]).unwrap_or(false) {
+            continue;
+        }
+        match s.kind {
+            core::StepKind::Dup => {
+                out.insert(s.i, "zdjęcie jest w bibliotece FIBO: nie odkładamy go do kwarantanny, bo biblioteka wskazywałaby brakujący plik".to_string());
+            }
+            core::StepKind::Move => {
+                let dp = s.dst.as_ref().and_then(|d| mounts.get(&d.disk).map(|dm| core::abs(dm, &d.rel).display().to_string()));
+                match dp {
+                    None => {}
+                    Some(dp) if !under_root(&dp) => {
+                        out.insert(s.i, "zdjęcie jest w bibliotece FIBO, a miejsce docelowe leży poza jej folderami: zostaje, żeby biblioteka go nie zgubiła".to_string());
+                    }
+                    Some(dp) if locked(&p) || locked(&dp) => {
+                        out.insert(s.i, "zdjęcie jest w zablokowanym folderze biblioteki FIBO".to_string());
+                    }
+                    Some(_) => {}
+                }
+            }
         }
     }
     out
+}
+
+/// Biblioteka FIBO: zdjęcie, które zmieniło miejsce, dostaje nową ścieżkę (id, opisy, tagi, twarze i albumy zostają). Bezpieczne przy powtórzeniu.
+fn library_relocate(app: &AppHandle, from: &str, to: &str) {
+    let state = app.state::<crate::AppState>();
+    let id: Option<i64> = {
+        let Ok(conn) = state.db.lock() else { return };
+        conn.query_row("SELECT id FROM photos WHERE path = ?1 COLLATE NOCASE", [from], |r| r.get(0)).ok()
+    };
+    let Some(id) = id else { return };
+    let target = std::path::Path::new(to);
+    if let Some(dest) = target.parent() {
+        let _ = crate::relocate_in_db(&state, id, target, dest);
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -858,14 +905,16 @@ pub async fn pelny_exec_start(app: AppHandle) -> Result<ExecView, String> {
             e.undo = None;
             e.verify = None;
         });
+        let app2 = app.clone();
         std::thread::spawn(move || {
             let free: HashMap<String, u64> = mounts.iter().filter_map(|(id, m)| sys::space(m).map(|s| (id.clone(), s.1))).collect();
             let live = FsLive { mounts, free, cloud: Box::new(|md| crate::geo::cloud_only(md)) };
             let journal = core::Journal::new(&jpath);
             let progress = |p: &ExecProgress| ex(|e| e.progress = Some(p.clone()));
             let hook = |_: &str| -> Result<(), String> { Ok(()) };
+            let moved = |from: &str, to: &str| library_relocate(&app2, from, to);
             let c = ectl();
-            let out = exec::run_execute(&exec::Exec { plan: &plan, batch: &batch, live: &live, journal: &journal, ctl: &c, progress: &progress, hook: &hook, batch_size: 25, excluded: &excluded });
+            let out = exec::run_execute(&exec::Exec { plan: &plan, batch: &batch, live: &live, journal: &journal, ctl: &c, progress: &progress, hook: &hook, batch_size: 25, excluded: &excluded, moved: &moved });
             let outcome = out.unwrap_or_else(|e| ExecOutcome::Halted(e));
             ex(|e| {
                 e.running = false;
@@ -952,7 +1001,7 @@ pub async fn pelny_undo(app: AppHandle, only: Option<Vec<usize>>) -> Result<Exec
         let live = FsLive { mounts, free: HashMap::new(), cloud: Box::new(|md| crate::geo::cloud_only(md)) };
         ectl().set(0);
         let set: Option<std::collections::HashSet<usize>> = only.map(|v| v.into_iter().collect());
-        let rep = exec::undo_run(&plan, &batch, &live, &core::Journal::new(&journal_path(&app, &batch)?), &ectl(), set.as_ref())?;
+        let rep = exec::undo_run_with(&plan, &batch, &live, &core::Journal::new(&journal_path(&app, &batch)?), &ectl(), set.as_ref(), &|from: &str, to: &str| library_relocate(&app, from, to))?;
         ex(|e| {
             e.undo = Some(rep);
             e.outcome = None;

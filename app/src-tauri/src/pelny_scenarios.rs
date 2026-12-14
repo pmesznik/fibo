@@ -173,7 +173,7 @@ fn s01_overlapping_steps_are_rejected_as_a_whole() {
     let b = Key::new("C", "Telefon/DCIM/a.jpg");
     let fa = inv.by_key()[&a].clone();
     let fb = inv.by_key()[&b].clone();
-    let mk = |i: usize, s: &FileRec, wit: &Key| Step { i, kind: StepKind::Dup, src: s.key(), dst: None, wit: Some(wit.clone()), pre: Pre { size: s.size, mtime: s.mtime, sha: s.sha.clone().unwrap() } };
+    let mk = |i: usize, s: &FileRec, wit: &Key| Step { i, kind: StepKind::Dup, src: s.key(), dst: None, wit: Some(wit.clone()), rider_of: None, pre: Pre { size: s.size, mtime: s.mtime, sha: s.sha.clone().unwrap() } };
     let mut plan = build_plan(&inv, &Decisions::default(), 1);
     plan.steps = vec![mk(0, &fa, &b), mk(1, &fb, &a)];
     let v = check_plan(&inv, &plan, &w.connected());
@@ -190,7 +190,7 @@ fn s01b_chain_of_witnesses_with_a_survivor_is_accepted() {
     }
     let inv = w.inventory();
     let g: Vec<FileRec> = inv.files.clone();
-    let mk = |i: usize, s: &FileRec, wit: &FileRec| Step { i, kind: StepKind::Dup, src: s.key(), dst: None, wit: Some(wit.key()), pre: Pre { size: s.size, mtime: s.mtime, sha: s.sha.clone().unwrap() } };
+    let mk = |i: usize, s: &FileRec, wit: &FileRec| Step { i, kind: StepKind::Dup, src: s.key(), dst: None, wit: Some(wit.key()), rider_of: None, pre: Pre { size: s.size, mtime: s.mtime, sha: s.sha.clone().unwrap() } };
     let mut plan = build_plan(&inv, &Decisions::default(), 1);
     plan.steps = vec![mk(0, &g[0], &g[1]), mk(1, &g[1], &g[2])];
     assert!(check_plan(&inv, &plan, &w.connected()).is_empty());
@@ -407,7 +407,7 @@ fn s10_quarantine_and_backup_folder_are_not_copies() {
     let src = inv.files.iter().find(|f| f.rel == "A/p.jpg").unwrap().clone();
     let q = inv.files.iter().find(|f| f.rel.starts_with(QDIR)).unwrap().clone();
     let mut plan = build_plan(&inv, &Decisions::default(), 1);
-    plan.steps = vec![Step { i: 0, kind: StepKind::Dup, src: src.key(), dst: None, wit: Some(q.key()), pre: Pre { size: src.size, mtime: src.mtime, sha: src.sha.clone().unwrap() } }];
+    plan.steps = vec![Step { i: 0, kind: StepKind::Dup, src: src.key(), dst: None, wit: Some(q.key()), rider_of: None, pre: Pre { size: src.size, mtime: src.mtime, sha: src.sha.clone().unwrap() } }];
     let v = check_plan(&inv, &plan, &w.connected());
     assert!(codes(&v).contains(&"witness_special"), "{v:?}");
 }
@@ -469,7 +469,7 @@ fn s14_cloud_placeholders_are_never_copies_or_touched() {
     // Ręczny krok na zaślepce jest odrzucony.
     let cl = inv.files.iter().find(|f| f.cloud).unwrap().clone();
     let mut p2 = plan.clone();
-    p2.steps = vec![Step { i: 0, kind: StepKind::Move, src: cl.key(), dst: Some(Key::new("C", "X/p.jpg")), wit: None, pre: Pre { size: cl.size, mtime: cl.mtime, sha: String::new() } }];
+    p2.steps = vec![Step { i: 0, kind: StepKind::Move, src: cl.key(), dst: Some(Key::new("C", "X/p.jpg")), wit: None, rider_of: None, pre: Pre { size: cl.size, mtime: cl.mtime, sha: String::new() } }];
     assert!(codes(&check_plan(&inv, &p2, &w.connected())).contains(&"cloud_source"));
 }
 
@@ -676,7 +676,7 @@ fn fuzz_accepted_plans_never_lose_content_and_hostile_plans_are_caught() {
                     let wit = if rng.below(3) == 0 { g[rng.below(g.len() as u64) as usize] } else { g[(n + 1) % g.len()] };
                     if seen.insert(s.key()) {
                         let i = plan.steps.len();
-                        plan.steps.push(Step { i, kind: StepKind::Dup, src: s.key(), dst: None, wit: Some(wit.key()), pre: Pre { size: s.size, mtime: s.mtime, sha: s.sha.clone().unwrap() } });
+                        plan.steps.push(Step { i, kind: StepKind::Dup, src: s.key(), dst: None, wit: Some(wit.key()), rider_of: None, pre: Pre { size: s.size, mtime: s.mtime, sha: s.sha.clone().unwrap() } });
                     }
                 }
             }
@@ -698,4 +698,36 @@ fn fuzz_accepted_plans_never_lose_content_and_hostile_plans_are_caught() {
     }
     assert!(rejected > 0, "złośliwe plany powinny bywać odrzucane");
     let _ = accepted_hostile;
+}
+
+fn rec(rel: &str) -> FileRec {
+    FileRec { disk: "C".into(), rel: rel.into(), size: 10, mtime: T0, sha: Some(format!("h-{rel}")), cloud: false }
+}
+
+#[test]
+fn riders_include_fibo_json_and_originals_and_skip_ambiguous() {
+    let inv = Inventory::new(vec![
+        rec("A/IMG_1.jpg"),
+        rec("A/IMG_1.jpg.fibo.json"),
+        rec("A/.originals/IMG_1.jpg"),
+        rec("A/IMG_2.jpg"),
+        rec("A/IMG_2.cr2"),
+        rec("A/IMG_2.xmp"), // pasuje do dwóch zdjęć: nie jedzie za żadnym
+    ]);
+    let r = riders_of(&inv);
+    let owner = Key::new("C", "A/IMG_1.jpg");
+    assert_eq!(r.get(&Key::new("C", "A/IMG_1.jpg.fibo.json")), Some(&owner));
+    assert_eq!(r.get(&Key::new("C", "A/.originals/IMG_1.jpg")), Some(&owner));
+    assert!(!r.contains_key(&Key::new("C", "A/IMG_2.xmp")));
+}
+
+#[test]
+fn rider_dst_follows_photo_rename_and_originals_folder() {
+    let (s, d) = (Key::new("C", "A/IMG_1.jpg"), Key::new("C", "Porzadek/2023-11/IMG_1 (2).jpg"));
+    let j = rider_dst(&Key::new("C", "A/IMG_1.jpg.fibo.json"), &s, &d).unwrap();
+    assert_eq!(j.rel, "Porzadek/2023-11/IMG_1 (2).jpg.fibo.json");
+    let o = rider_dst(&Key::new("C", "A/.originals/IMG_1.jpg"), &s, &d).unwrap();
+    assert_eq!(o.rel, "Porzadek/2023-11/.originals/IMG_1 (2).jpg");
+    assert!(rider_dst(&Key::new("C", "B/IMG_1.jpg.fibo.json"), &s, &d).is_none());
+    assert!(rider_dst(&Key::new("D", "A/IMG_1.jpg.fibo.json"), &s, &d).is_none());
 }

@@ -32,7 +32,7 @@ fn prepared(w: &World) -> (Inventory, Plan, Journal) {
 fn exec_with(w: &World, plan: &Plan, j: &Journal, ctl: &Ctl, hook: &dyn Fn(&str) -> Result<(), String>) -> Result<ExecOutcome, String> {
     let live = w.live();
     let none = HashMap::new();
-    run_execute(&Exec { plan, batch: "B1", live: &live, journal: j, ctl, progress: &noprog, hook, batch_size: 2, excluded: &none })
+    run_execute(&Exec { plan, batch: "B1", live: &live, journal: j, ctl, progress: &noprog, hook, batch_size: 2, excluded: &none, moved: &|_, _| {} })
 }
 
 fn run_ok(w: &World, plan: &Plan, j: &Journal) -> ExecOutcome {
@@ -210,7 +210,7 @@ fn pause_boundary_cancel_and_resume() {
             ctl.set(2);
         }
     };
-    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &ctl, progress: &prog, hook: &nohook, batch_size: 2, excluded: &none }).unwrap();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &ctl, progress: &prog, hook: &nohook, batch_size: 2, excluded: &none, moved: &|_, _| {} }).unwrap();
     assert_eq!(out, ExecOutcome::Cancelled);
     assert!(before.is_subset(&contents(&w)));
     ctl.set(0);
@@ -269,11 +269,11 @@ fn disk_unplugged_mid_run_halts_and_resumes_without_loss() {
         }
         Ok(())
     };
-    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &hook, batch_size: 2, excluded: &none }).unwrap();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &hook, batch_size: 2, excluded: &none, moved: &|_, _| {} }).unwrap();
     assert!(matches!(out, ExecOutcome::Halted(_)), "{out:?}");
     assert!(before.is_subset(&contents(&w)));
     fl.off.set(None);
-    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 2, excluded: &none }).unwrap();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &fl, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 2, excluded: &none, moved: &|_, _| {} }).unwrap();
     assert!(matches!(out, ExecOutcome::Finished { .. }), "{out:?}");
     assert_eq!(analyze(&w.inventory()).dup_groups, 0);
 }
@@ -363,7 +363,7 @@ fn excluded_steps_are_skipped_with_a_reason() {
     let mut ex = HashMap::new();
     ex.insert(mv.i, "zdjęcie jest w bibliotece FIBO".to_string());
     let live = w.live();
-    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 5, excluded: &ex }).unwrap();
+    let out = run_execute(&Exec { plan: &plan, batch: "B1", live: &live, journal: &j, ctl: &Ctl::default(), progress: &noprog, hook: &nohook, batch_size: 5, excluded: &ex, moved: &|_, _| {} }).unwrap();
     assert!(matches!(out, ExecOutcome::Finished { skipped: 1, .. }), "{out:?}");
     assert!(abs(&w.mounts["C"], "Telefon/DCIM/d.jpg").is_file());
     let st = j.state();
@@ -446,4 +446,135 @@ fn fuzz_execution_with_crashes_and_hostile_edits_never_loses_content() {
         assert!(need.is_subset(&w.live_contents()), "round {round}: UTRATA po wykonaniu planu");
         let _ = fs::remove_dir_all(&w.base);
     }
+}
+
+/// Kroki Move (przenosiny) z planu zbudowanego na świecie: (src, dst, między dyskami?).
+fn move_steps(w: &World) -> Vec<(Key, Key, bool)> {
+    let plan = build_plan(&w.inventory(), &decisions(w), 1);
+    plan.steps.iter().filter(|s| s.kind == StepKind::Move).map(|s| (s.src.clone(), s.dst.clone().unwrap(), s.src.disk != s.dst.as_ref().unwrap().disk)).collect()
+}
+
+fn exists(w: &World, k: &Key) -> bool {
+    abs(&w.mounts[&k.disk], &k.rel).is_file()
+}
+
+/// Dokłada pliki towarzyszące (nazwa z rozszerzeniem i sam rdzeń) przy wszystkich zdjęciach, które plan przeniesie.
+fn add_sidecars(w: &World) -> Vec<(Key, Key, bool)> {
+    let moves = move_steps(w);
+    assert!(!moves.is_empty());
+    for (i, (s, _, _)) in moves.iter().enumerate() {
+        let stem = s.rel.rsplit_once('.').map_or(s.rel.clone(), |x| x.0.to_string());
+        w.put(&s.disk, &format!("{}.xmp", s.rel), format!("xmp-a-{i}").as_bytes(), 1_600_000_000);
+        w.put(&s.disk, &format!("{stem}.aae"), format!("aae-b-{i}").as_bytes(), 1_600_000_000);
+    }
+    moves
+}
+
+fn side_of(k: &Key, ext: &str, with_full: bool) -> Key {
+    let stem = k.rel.rsplit_once('.').map_or(k.rel.clone(), |x| x.0.to_string());
+    Key { disk: k.disk.clone(), rel: if with_full { format!("{}.{ext}", k.rel) } else { format!("{stem}.{ext}") } }
+}
+
+#[test]
+fn sidecars_travel_with_the_photo_and_are_never_deleted() {
+    let w = world("x30");
+    let moves = add_sidecars(&w);
+    let before = contents(&w);
+    let (_, plan, j) = prepared(&w);
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { skipped: 0, .. }), "{out:?}");
+    assert_eq!(contents(&w), before, "pliki towarzyszące nadal żyją (żadna treść nie zginęła)");
+    let mut cross = 0;
+    for (s, d, x) in &moves {
+        assert!(exists(&w, &side_of(d, "xmp", true)), "xmp przy {}", d.rel);
+        assert!(exists(&w, &side_of(d, "aae", false)), "aae przy {}", d.rel);
+        assert!(!exists(&w, &side_of(s, "xmp", true)), "xmp nie został przy {}", s.rel);
+        if *x {
+            cross += 1;
+        }
+    }
+    println!("przenosin: {}, między dyskami: {cross}", moves.len());
+}
+
+#[test]
+fn sidecars_follow_through_a_crash_at_every_point() {
+    let w0 = world("x31");
+    let moves = add_sidecars(&w0);
+    let n = {
+        let (_, plan, j) = prepared(&w0);
+        let count = Cell::new(0usize);
+        exec_with(&w0, &plan, &j, &Ctl::default(), &|_| { count.set(count.get() + 1); Ok(()) }).unwrap();
+        count.get()
+    };
+    assert!(n > 5);
+    for k in 0..n {
+        let w = world(&format!("x32-{k}"));
+        add_sidecars(&w);
+        let before = contents(&w);
+        let (_, plan, j) = prepared(&w);
+        let c = Cell::new(0usize);
+        let r = exec_with(&w, &plan, &j, &Ctl::default(), &|h| { if c.get() == k { return Err(format!("awaria w {h}")); } c.set(c.get() + 1); Ok(()) });
+        assert!(r.is_err(), "k={k}");
+        let out = run_ok(&w, &plan, &j);
+        assert!(matches!(out, ExecOutcome::Finished { .. }), "k={k} {out:?}");
+        assert_eq!(contents(&w), before, "k={k}: treść zachowana");
+        for (_, d, _) in &moves {
+            assert!(exists(&w, &side_of(d, "xmp", true)), "k={k}: xmp przy {}", d.rel);
+            assert!(exists(&w, &side_of(d, "aae", false)), "k={k}: aae przy {}", d.rel);
+        }
+    }
+}
+
+#[test]
+fn undo_brings_sidecars_back_and_a_shared_stem_stays_put() {
+    let w = world("x33");
+    let moves = add_sidecars(&w);
+    let before = contents(&w);
+    let (_, plan, j) = prepared(&w);
+    run_ok(&w, &plan, &j);
+    let rep = undo_run(&plan, "B1", &w.live(), &j, &Ctl::default(), None).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+    assert_eq!(contents(&w), before);
+    for (s, d, _) in &moves {
+        assert!(exists(&w, &side_of(s, "xmp", true)), "xmp wrócił do {}", s.rel);
+        assert!(exists(&w, &side_of(s, "aae", false)), "aae wrócił do {}", s.rel);
+        assert!(!exists(&w, &side_of(d, "xmp", true)), "w nowym miejscu nic nie zostało");
+    }
+}
+
+#[test]
+fn sidecar_with_a_taken_destination_stays_behind_without_overwriting() {
+    let w = world("x34");
+    let moves = add_sidecars(&w);
+    let (s, d, _) = moves[0].clone();
+    // Cel pliku towarzyszącego zajęty cudzą treścią.
+    w.put(&d.disk, &side_of(&d, "xmp", true).rel, b"cudze", 1_500_000_000);
+    let before = contents(&w);
+    let (_, plan, j) = prepared(&w);
+    run_ok(&w, &plan, &j);
+    assert_eq!(fs::read(abs(&w.mounts[&d.disk], &side_of(&d, "xmp", true).rel)).unwrap(), b"cudze");
+    assert!(exists(&w, &side_of(&s, "xmp", true)), "xmp zostaje przy dawnym miejscu");
+    assert_eq!(contents(&w), before);
+}
+
+#[test]
+fn sidecar_follows_a_photo_renamed_after_a_collision() {
+    let w = world("x35");
+    w.put("C", "Telefon/DCIM/d.jpg.xmp", b"xmp-d", T0);
+    let (_, plan, j) = prepared(&w);
+    let m = plan.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with("d.jpg")).unwrap().clone();
+    assert!(plan.steps.iter().any(|s| s.rider_of.as_ref() == Some(&m.src)), "plik towarzyszący ma własny krok");
+    let d = m.dst.clone().unwrap();
+    w.put(&d.disk, &d.rel, &blob(9999, 500), T0);
+    assert!(matches!(run_ok(&w, &plan, &j), ExecOutcome::Decision { .. }));
+    j.append(&Rec::Decision { i: usize::MAX, what: "kolizja".into(), ans: "rename".into(), at: 1 }).unwrap();
+    let before = contents(&w);
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { .. }), "{out:?}");
+    assert!(before.is_subset(&contents(&w)));
+    let ren = d.rel.replace("d.jpg", "d (2).jpg");
+    assert!(abs(&w.mounts[&d.disk], &format!("{ren}.xmp")).is_file(), "xmp obok zmienionej nazwy");
+    assert!(!abs(&w.mounts["C"], "Telefon/DCIM/d.jpg.xmp").is_file());
+    let rep = undo_run(&plan, "B1", &w.live(), &j, &Ctl::default(), None).unwrap();
+    assert!(abs(&w.mounts["C"], "Telefon/DCIM/d.jpg.xmp").is_file(), "xmp wrócił: {:?}", rep.problems);
 }
