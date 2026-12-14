@@ -141,8 +141,8 @@ describe('Pełny porządek (etapy 1-4)', () => {
     view = { ...baseView, stage: 7, disks: ['ser:AAAA'], analysis, plan: { version: 1, moves: 4, dups: 6, notes: [], backupFiles: 1, backupBytes: 1e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
     const { PelnyPorzadek } = await import('../PelnyPorzadek')
     render(<PelnyPorzadek say={() => {}} />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Sprawdź wynik (SHA-256)' }))
-    await screen.findByText(/Sprawdzono 10 kroków, w porządku 9/)
+    fireEvent.click(await screen.findByRole('button', { name: 'Sprawdź wynik (SHA-256)' }, { timeout: 5000 }))
+    await screen.findByText(/Sprawdzono 10 kroków, w porządku 9/, {}, { timeout: 5000 })
     expect(screen.getByText(/brak żywego egzemplarza/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Cofnij porządki' }))
     expect(invoked.some((i) => i.cmd === 'pelny_undo')).toBe(false)

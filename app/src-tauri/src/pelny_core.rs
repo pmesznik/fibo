@@ -323,6 +323,9 @@ pub struct Step {
     /// Kopia, która zostaje (tylko Dup): jej ścieżka PO wykonaniu przenosin.
     pub wit: Option<Key>,
     pub pre: Pre,
+    /// Plik towarzyszący (XMP, AAE, THM…): jedzie za zdjęciem o tej ścieżce i trafia obok niego. Pomijany, gdy zdjęcie nie zostało przeniesione.
+    #[serde(default)]
+    pub rider_of: Option<Key>,
 }
 
 /// Tożsamość dysku zapisana w planie.
@@ -399,6 +402,53 @@ fn fix_idents(inv: &Inventory, plan: &mut Plan) {
 }
 
 /// Buduje plan: najpierw przenosiny zachowywanych egzemplarzy, potem kwarantanna duplikatów (każdy z dowodem: kopia w miejscu, które zostaje).
+/// Ścieżka względna: folder + nazwa (folder może być pusty = korzeń dysku).
+pub fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+}
+
+/// Nowa nazwa pliku towarzyszącego po zmianie nazwy zdjęcia: „IMG_1.jpg.xmp” → „<nowa>.jpg.xmp”, „IMG_1.xmp” → „<nowy rdzeń>.xmp”.
+pub fn side_name(sc: &str, from: &str, to: &str) -> Option<String> {
+    let (scl, froml) = (sc.to_lowercase(), from.to_lowercase());
+    if scl.len() == sc.len() && froml.len() == from.len() && scl.starts_with(&froml) && sc.is_char_boundary(from.len()) {
+        return Some(format!("{to}{}", &sc[from.len()..]));
+    }
+    let stem = |n: &str| n.rsplit_once('.').map_or(n.to_string(), |x| x.0.to_string());
+    let (fs_, ts_) = (stem(from), stem(to));
+    if scl.len() == sc.len() && scl.starts_with(&fs_.to_lowercase()) && sc.is_char_boundary(fs_.len()) {
+        return Some(format!("{ts_}{}", &sc[fs_.len()..]));
+    }
+    None
+}
+
+fn is_side_ext(name: &str) -> bool {
+    name.rsplit_once('.').map_or(false, |(_, e)| crate::geo_core::SIDECAR_EXT.contains(&e.to_lowercase().as_str()))
+}
+
+/// Pliki towarzyszące → zdjęcie, do którego należą (ten sam folder, ta sama nazwa albo rdzeń nazwy). Plik, który pasuje do kilku zdjęć naraz
+/// (IMG_1.jpg i IMG_1.cr2 dzielą IMG_1.xmp), nie jedzie za żadnym: zostaje na miejscu.
+pub fn riders_of(inv: &Inventory) -> HashMap<Key, Key> {
+    let mut dirs: HashMap<(String, String), Vec<&FileRec>> = HashMap::new();
+    for f in inv.files.iter().filter(|f| Inventory::countable(f)) {
+        dirs.entry((f.disk.clone(), f.key().dir().to_lowercase())).or_default().push(f);
+    }
+    let mut claim: HashMap<Key, Vec<Key>> = HashMap::new();
+    for fs_ in dirs.values() {
+        for f in fs_.iter().filter(|f| !is_side_ext(f.key().name())) {
+            let name = f.key().name().to_lowercase();
+            let stem = name.rsplit_once('.').map_or(name.clone(), |x| x.0.to_string());
+            for r in fs_.iter().filter(|r| is_side_ext(r.key().name())) {
+                let rn = r.key().name().to_lowercase();
+                let base = rn.rsplit_once('.').map_or(rn.clone(), |x| x.0.to_string());
+                if base == stem || base == name {
+                    claim.entry(r.key()).or_default().push(f.key());
+                }
+            }
+        }
+    }
+    claim.into_iter().filter(|(_, v)| v.len() == 1).map(|(k, v)| (k, v.into_iter().next().unwrap())).collect()
+}
+
 pub fn build_plan(inv: &Inventory, dec: &Decisions, version: u32) -> Plan {
     let groups = inv.groups();
     let all: HashSet<(String, String)> = inv.files.iter().map(|f| (f.disk.clone(), ci(&f.rel))).collect();
@@ -418,8 +468,24 @@ pub fn build_plan(inv: &Inventory, dec: &Decisions, version: u32) -> Plan {
         let coll = if dec.role(&k) == Role::Collect { 1 } else { 0 };
         (r, coll, on_target, f.rel.len(), k)
     };
+    // Pliki towarzyszące jadą za zdjęciem, które plan przenosi; reszta jest traktowana jak zwykłe pliki.
+    let riders = riders_of(inv);
+    let mut moving: HashSet<Key> = HashSet::new();
     for (_, g) in groups.iter() {
-        let mut g: Vec<&FileRec> = g.clone();
+        let mut g: Vec<&FileRec> = g.iter().copied().filter(|f| !riders.contains_key(&f.key())).collect();
+        g.sort_by_key(|f| rank(f));
+        if let Some(k) = g.first() {
+            if dec.role(&k.key()) == Role::Collect {
+                moving.insert(k.key());
+            }
+        }
+    }
+    let by_key = inv.by_key();
+    for (_, g) in groups.iter() {
+        let mut g: Vec<&FileRec> = g.iter().copied().filter(|f| !riders.get(&f.key()).map_or(false, |o| moving.contains(o))).collect();
+        if g.is_empty() {
+            continue;
+        }
         g.sort_by_key(|f| rank(f));
         let keep = g[0];
         let kk = keep.key();
@@ -442,7 +508,19 @@ pub fn build_plan(inv: &Inventory, dec: &Decisions, version: u32) -> Plan {
             }
             taken.insert((dst.disk.clone(), ci(&dst.rel)));
             final_key = dst.clone();
-            moves.push(Step { i: 0, kind: StepKind::Move, src: kk.clone(), dst: Some(dst), wit: None, pre: pre_of(keep) });
+            moves.push(Step { i: 0, kind: StepKind::Move, src: kk.clone(), dst: Some(dst.clone()), wit: None, pre: pre_of(keep), rider_of: None });
+            for (rk, ok) in riders.iter().filter(|(_, o)| **o == kk).collect::<std::collections::BTreeMap<_, _>>() {
+                let Some(rf) = by_key.get(rk) else { continue };
+                let Some(newn) = side_name(rk.name(), ok.name(), dst.name()) else { continue };
+                let mut rd = Key::new(&dst.disk, &join_rel(&dst.dir(), &newn));
+                let mut n = 1;
+                while taken.contains(&(rd.disk.clone(), ci(&rd.rel))) {
+                    n += 1;
+                    rd = Key::new(&dst.disk, &join_rel(&dst.dir(), &format!("({n}) {newn}")));
+                }
+                taken.insert((rd.disk.clone(), ci(&rd.rel)));
+                moves.push(Step { i: 0, kind: StepKind::Move, src: rk.clone(), dst: Some(rd), wit: None, pre: pre_of(rf), rider_of: Some(kk.clone()) });
+            }
         }
         if !dec.dedupe {
             continue;
@@ -452,7 +530,7 @@ pub fn build_plan(inv: &Inventory, dec: &Decisions, version: u32) -> Plan {
                 excluded_skipped += 1;
                 continue;
             }
-            dups.push(Step { i: 0, kind: StepKind::Dup, src: o.key(), dst: None, wit: Some(final_key.clone()), pre: pre_of(o) });
+            dups.push(Step { i: 0, kind: StepKind::Dup, src: o.key(), dst: None, wit: Some(final_key.clone()), pre: pre_of(o), rider_of: None });
         }
     }
     if excluded_skipped > 0 {
@@ -792,8 +870,10 @@ pub fn dry_run(inv: &Inventory, plan: &Plan, connected: &HashSet<String>, live: 
                                         } else if d.disk != st.src.disk {
                                             *need.entry(d.disk.clone()).or_default() += st.pre.size;
                                         }
-                                        // Pliki towarzyszące (xmp, aae itp.) jadą razem z plikiem.
-                                        r.sidecars += crate::geo_core::sidecars(&sp).len() as u64;
+                                        // Pliki towarzyszące (xmp, aae itp.) jadą razem ze zdjęciem jako osobne kroki.
+                                        if st.rider_of.is_some() {
+                                            r.sidecars += 1;
+                                        }
                                     }
                                 }
                             }
