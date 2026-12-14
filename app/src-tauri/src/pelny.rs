@@ -107,8 +107,41 @@ fn load(app: &AppHandle, disks: &[String]) -> Result<(Inventory, Analysis, Strin
     // Tylko dyski podłączone: kopie na odłączonych nie są świadkami i nie są ruszane.
     let use_disks: Vec<String> = disks.iter().filter(|d| conn.contains_key(*d)).cloned().collect();
     let inv = Inventory::new(b.inventory(&use_disks)?);
-    let a = core::analyze(&inv);
+    let mut a = core::analyze(&inv);
+    content_hints(&inv, &conn, &mut a);
     Ok((inv, a, stamp_of(app, disks)?))
+}
+
+/// Folder bez podpowiedzi z nazwy dostaje „collect”, gdy jego zawartość wygląda na zbiorczą (EXIF z próbki do 60 zdjęć na folder, dyski podłączone teraz).
+fn content_hints(inv: &Inventory, mounts: &HashMap<String, PathBuf>, a: &mut Analysis) {
+    let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut by_dir: HashMap<(String, String), Vec<&core::FileRec>> = HashMap::new();
+    for f in inv.files.iter().filter(|f| Inventory::countable(f)) {
+        by_dir.entry((f.disk.clone(), f.key().dir())).or_default().push(f);
+    }
+    let empty: HashSet<(String, String)> = a.dir_stats.iter().filter(|d| d.hint.is_empty()).map(|d| (d.disk.clone(), d.dir.clone())).collect();
+    let mut metas = vec![];
+    let mut dir_of: HashMap<String, (String, String)> = HashMap::new();
+    for (k, mut files) in by_dir.into_iter().filter(|(k, _)| empty.contains(k)) {
+        let Some(m) = mounts.get(&k.0) else { continue };
+        files.sort_by(|x, y| x.rel.cmp(&y.rel));
+        for f in core::sample_even(&files, 60) {
+            let p = core::abs(m, &f.rel);
+            if let Ok(Some(meta)) = std::panic::catch_unwind(|| crate::geo_core::read_meta(&p, now_s)) {
+                dir_of.insert(meta.dir.clone(), k.clone());
+                metas.push(meta);
+            }
+        }
+    }
+    let nearest = |x: f64, y: f64| crate::places::nearest(x, y).map(|p| p.0.to_string());
+    let is_place = |w: &str| crate::places::is_place_word(w);
+    let names = crate::geo_core::Names { nearest: &nearest, is_place: &is_place };
+    let hints = core::content_hints(&metas, &names, &|d| dir_of.get(d).cloned());
+    for d in a.dir_stats.iter_mut().filter(|d| d.hint.is_empty()) {
+        if let Some(h) = hints.get(&(d.disk.clone(), d.dir.clone())) {
+            d.hint = (*h).to_string();
+        }
+    }
 }
 
 /* ===== Widok dla interfejsu ===== */
@@ -426,7 +459,7 @@ fn trip_folders(inv: &Inventory, dec: &Decisions, mounts: &HashMap<String, PathB
     let nearest = |a: f64, b: f64| crate::places::nearest(a, b).map(|p| p.0.to_string());
     let is_place = |w: &str| crate::places::is_place_word(w);
     let names = crate::geo_core::Names { nearest: &nearest, is_place: &is_place };
-    core::trip_map(&metas, &names, &crate::geo_core::Params::default(), &|path| by_path.get(path).cloned())
+    core::layout_map(&metas, &names, &crate::geo_core::Params::default(), &|path| by_path.get(path).cloned())
 }
 
 /// Etap 4: zbuduj plan z aktualnych decyzji i sprawdź go jako całość. Nic nie jest zmieniane na dyskach.

@@ -292,6 +292,11 @@ pub fn clean_name(s: &str) -> String {
     }
 }
 
+fn year_of(mtime: i64) -> String {
+    let (y, _, _) = civil_from_days(mtime.div_euclid(86400));
+    format!("{y:04}")
+}
+
 fn month_of(mtime: i64) -> String {
     let (y, m, _) = civil_from_days(mtime.div_euclid(86400));
     format!("{y:04}-{m:02}")
@@ -479,6 +484,28 @@ pub fn riders_of(inv: &Inventory) -> HashMap<Key, Key> {
     claim.into_iter().filter(|(_, v)| v.len() == 1).map(|(k, v)| (k, v.into_iter().next().unwrap())).collect()
 }
 
+/// Podpowiedź po ZAWARTOŚCI: foldery, które zakładka Katalogi zdjęć uznaje za zbiorcze (zdjęcia z wielu miejsc i długiego okresu, bez względu na nazwę),
+/// dostają „collect”. Dobre foldery i niejasne zostawiamy bez podpowiedzi (decyzja należy do użytkownika). Klucz: (dysk, folder).
+pub fn content_hints(metas: &[crate::geo_core::Meta], names: &crate::geo_core::Names, to_dir: &dyn Fn(&str) -> Option<(String, String)>) -> HashMap<(String, String), &'static str> {
+    let mut out = HashMap::new();
+    for d in crate::geo_core::classify_dirs(metas, names) {
+        if d.kind == crate::geo_core::DirKind::Bulk {
+            if let Some(k) = to_dir(&d.path) {
+                out.insert(k, "collect");
+            }
+        }
+    }
+    out
+}
+
+/// Próbka plików folderu do oceny zawartości: równomiernie rozłożone, nie więcej niż `max` (EXIF czytamy tylko z próbki).
+pub fn sample_even<T: Clone>(items: &[T], max: usize) -> Vec<T> {
+    if items.len() <= max || max == 0 {
+        return items.to_vec();
+    }
+    (0..max).map(|i| items[i * items.len() / max].clone()).collect()
+}
+
 pub fn build_plan(inv: &Inventory, dec: &Decisions, version: u32) -> Plan {
     build_plan_with(inv, dec, version, &HashMap::new())
 }
@@ -505,6 +532,50 @@ pub fn trip_map(metas: &[crate::geo_core::Meta], names: &crate::geo_core::Names,
                 out.insert(k, folder.clone());
             }
         }
+    }
+    out
+}
+
+/// Zdjęcia, które nie są z wyjazdu: dzień (grupa zdjęć w odstępach do 6 godzin) z co najmniej `EVENT_MIN` zdjęciami to wydarzenie
+/// („2025-05-24 Gliwice”, miejsce z GPS, jeśli jest), reszta trafia do folderu roku (rok z daty zdjęcia). Zdjęcia bez żadnej daty nie dostają wpisu.
+pub const EVENT_MIN: usize = 8;
+pub const EVENT_GAP_SECS: i64 = 6 * 3600;
+
+pub fn layout_map(metas: &[crate::geo_core::Meta], names: &crate::geo_core::Names, params: &crate::geo_core::Params, to_key: &dyn Fn(&str) -> Option<Key>) -> HashMap<Key, String> {
+    use crate::geo_core::{day_string, DateSrc, Kind};
+    let mut out = trip_map(metas, names, params, to_key);
+    let mut rest: Vec<(i64, usize)> = vec![];
+    for (i, m) in metas.iter().enumerate() {
+        let Some(k) = to_key(&m.path) else { continue };
+        if out.contains_key(&k) || m.kind == Kind::Screenshot || m.src == DateSrc::None {
+            continue;
+        }
+        if let Some(t) = m.local {
+            rest.push((t, i));
+        }
+    }
+    rest.sort();
+    let mut i = 0;
+    while i < rest.len() {
+        let mut j = i + 1;
+        while j < rest.len() && rest[j].0 - rest[j - 1].0 <= EVENT_GAP_SECS {
+            j += 1;
+        }
+        let cluster = &rest[i..j];
+        let folder = if cluster.len() >= EVENT_MIN {
+            let (first, last) = (day_string(cluster[0].0), day_string(cluster[cluster.len() - 1].0));
+            let gps: Vec<(f64, f64)> = cluster.iter().filter_map(|&(_, x)| metas[x].lat.zip(metas[x].lon)).collect();
+            let place = if gps.is_empty() { None } else { (names.nearest)(gps.iter().map(|g| g.0).sum::<f64>() / gps.len() as f64, gps.iter().map(|g| g.1).sum::<f64>() / gps.len() as f64) };
+            Some(trip_folder(&first, &last, place.as_deref()))
+        } else {
+            None
+        };
+        for &(t, x) in cluster {
+            if let Some(k) = to_key(&metas[x].path) {
+                out.insert(k, folder.clone().unwrap_or_else(|| day_string(t)[..4].to_string()));
+            }
+        }
+        i = j;
     }
     out
 }
@@ -553,7 +624,7 @@ pub fn build_plan_with(inv: &Inventory, dec: &Decisions, version: u32, trips: &H
         let mut final_key = kk.clone();
         if dec.role(&kk) == Role::Collect {
             let disk = dec.target_disk.clone().unwrap_or_else(|| kk.disk.clone());
-            let folder = dec.name_of(&kk).map(clean_name).or_else(|| if dec.trips { trips.get(&kk).cloned() } else { None }).unwrap_or_else(|| month_of(keep.mtime));
+            let folder = dec.name_of(&kk).map(clean_name).or_else(|| if dec.trips { trips.get(&kk).cloned() } else { None }).unwrap_or_else(|| if dec.trips { year_of(keep.mtime) } else { month_of(keep.mtime) });
             let root = dec.dest_root.trim_matches('/');
             let base = if root.is_empty() { folder } else { format!("{}/{}", clean_name(root), folder) };
             let orig = kk.name().to_string();

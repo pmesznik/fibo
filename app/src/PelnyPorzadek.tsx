@@ -156,7 +156,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
           <label>Folder główny porządku<br />
             <input aria-label="Folder główny porządku" defaultValue={d.destRoot} key={d.destRoot} onBlur={async (e) => { if (e.target.value !== d.destRoot) apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: e.target.value, dedupe: d.dedupe, backupMode: d.backupMode, backupDisk: d.backupDisk }))) }} /></label>
         </div>
-        <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '10px 0 0' }}><input type="checkbox" aria-label="Foldery wyjazdów" checked={!!d.trips} onChange={async (e) => apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: d.destRoot, dedupe: d.dedupe, backupMode: d.backupMode, backupDisk: d.backupDisk, trips: e.target.checked })))} /> Zbieraj zdjęcia w foldery wyjazdów (miejsce z GPS i data, np. „2025-07-03 - 2025-07-09 Chorwacja”). Zdjęcia bez wyjazdu trafiają do folderów miesięcy.</label>
+        <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '10px 0 0' }}><input type="checkbox" aria-label="Foldery wyjazdów" checked={!!d.trips} onChange={async (e) => apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: d.destRoot, dedupe: d.dedupe, backupMode: d.backupMode, backupDisk: d.backupDisk, trips: e.target.checked })))} /> Układaj zdjęcia po wyjazdach i wydarzeniach: wyjazd (miejsce z GPS i data, np. „2025-07-12 - 2025-07-16 Split”), dzień z wieloma zdjęciami (np. „2025-05-24 Gliwice”), a pozostałe do folderu roku. Wyłączone = foldery miesięcy.</label>
         <label style={{ display: 'flex', gap: 8, alignItems: 'center', margin: '10px 0 0' }}><input type="checkbox" checked={d.dedupe} onChange={async (e) => apply(await run('opt', () => pelnySetOptions({ targetDisk: d.targetDisk, destRoot: d.destRoot, dedupe: e.target.checked, backupMode: d.backupMode, backupDisk: d.backupDisk })))} /> Duplikaty trafiają do kwarantanny (zostaje zawsze jedna kopia, nic nie jest kasowane)</label>
       </div>
       <div className="sec">
@@ -173,7 +173,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
       </div>
       <div className="sec">
         <h3>Foldery</h3>
-        <div style={{ marginBottom: 8 }}><button disabled={!!busy} onClick={async () => { apply(await run('hints', pelnyApplyHints)); say('Zastosowano podpowiedzi tam, gdzie nie było jeszcze decyzji.', 'ok') }}>Zastosuj podpowiedzi z nazw folderów</button> <span className="muted" style={{ fontSize: 13 }}>(DCIM, Telefon, Pobrane → zbierz; nazwa z rokiem i miejscem → zachowaj; tylko tam, gdzie nie ma jeszcze Twojej decyzji)</span></div>
+        <div style={{ marginBottom: 8 }}><button disabled={!!busy} onClick={async () => { apply(await run('hints', pelnyApplyHints)); say('Zastosowano podpowiedzi tam, gdzie nie było jeszcze decyzji.', 'ok') }}>Zastosuj podpowiedzi (nazwy i zawartość folderów)</button> <span className="muted" style={{ fontSize: 13 }}>(DCIM, Telefon, Pobrane oraz foldery ze zdjęciami z wielu miejsc i dat, nawet o przypadkowej nazwie → zbierz; nazwa z rokiem i miejscem → zachowaj; tylko tam, gdzie nie ma jeszcze Twojej decyzji)</span></div>
         <DirTable view={view} disks={disks} onView={setView} onErr={setErr} />
       </div>
     </>

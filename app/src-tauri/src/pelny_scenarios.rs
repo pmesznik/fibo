@@ -777,10 +777,60 @@ fn plan_uses_trip_folder_only_when_enabled_and_name_wins() {
     d.trips = true;
     let on = build_plan_with(&inv, &d, 1, &trips);
     assert_eq!(dest(&on, "d.jpg"), "Porzadek/2025-07-03 Sopot/d.jpg");
-    assert!(dest(&on, "e.jpg").starts_with("Porzadek/2023-"), "zdjęcie poza wyjazdem zostaje w folderze miesiąca");
+    assert!(dest(&on, "e.jpg").starts_with("Porzadek/2023/"), "zdjęcie poza wyjazdem i wydarzeniem idzie do folderu roku: {}", dest(&on, "e.jpg"));
     d.dirs.insert(dir_key("C", "Telefon/DCIM"), DirDecision { role: Role::Collect, name: Some("Moje".into()) });
     let named = build_plan_with(&inv, &d, 1, &trips);
     assert_eq!(dest(&named, "d.jpg"), "Porzadek/Moje/d.jpg");
     assert!(check_plan(&inv, &on, &HashSet::from(["C".to_string(), "E".to_string(), "K".to_string()])).is_empty());
     let _ = fs::remove_dir_all(&w.base);
+}
+
+fn gmeta(i: usize, t: i64, gps: Option<(f64, f64)>) -> crate::geo_core::Meta {
+    use crate::geo_core::{DateSrc, Kind, Meta};
+    Meta { path: format!("C:\\X\\IMG_{i}.jpg"), dir: "C:\\X".into(), size: 1000 + i as u64, mtime: 0, kind: Kind::Photo, local: Some(t), utc: Some(t), tz_known: false, src: DateSrc::Exif, lat: gps.map(|g| g.0), lon: gps.map(|g| g.1), bad_date: false }
+}
+
+#[test]
+fn layout_map_makes_events_and_year_folders_for_non_trip_photos() {
+    use crate::geo_core::{days_from_civil, Names, Params};
+    let nearest = |_: f64, _: f64| Some("Gliwice".to_string());
+    let is_place = |_: &str| false;
+    let names = Names { nearest: &nearest, is_place: &is_place };
+    let mut metas = vec![];
+    // 10 zdjęć jednego popołudnia w domu = wydarzenie
+    for i in 0..10 {
+        metas.push(gmeta(i, days_from_civil(2025, 5, 24) * 86400 + 15 * 3600 + i as i64 * 1000, Some((50.29, 18.67))));
+    }
+    // 3 pojedyncze zdjęcia w różnych latach = foldery lat
+    metas.push(gmeta(100, days_from_civil(2024, 3, 4) * 86400 + 36000, Some((50.29, 18.67))));
+    metas.push(gmeta(101, days_from_civil(2024, 9, 4) * 86400 + 36000, None));
+    metas.push(gmeta(102, days_from_civil(2023, 1, 9) * 86400 + 36000, None));
+    let to_key = |p: &str| p.strip_prefix("C:\\").map(|r| Key::new("C", &r.replace('\\', "/")));
+    let m = layout_map(&metas, &names, &Params { home_km: 0.0, ..Params::default() }, &to_key);
+    assert_eq!(m[&Key::new("C", "X/IMG_0.jpg")], "2025-05-24 Gliwice");
+    assert_eq!(m[&Key::new("C", "X/IMG_9.jpg")], "2025-05-24 Gliwice");
+    assert_eq!(m[&Key::new("C", "X/IMG_100.jpg")], "2024");
+    assert_eq!(m[&Key::new("C", "X/IMG_101.jpg")], "2024");
+    assert_eq!(m[&Key::new("C", "X/IMG_102.jpg")], "2023");
+}
+
+#[test]
+fn content_hints_mark_bulk_dirs_regardless_of_name() {
+    use crate::geo_core::{days_from_civil, Names};
+    let places = [(43.5, 16.4), (49.3, 19.9), (51.5, -0.1), (54.4, 18.6), (50.0, 19.9), (52.2, 21.0)];
+    let nearest = |_: f64, _: f64| None;
+    let is_place = |_: &str| false;
+    let names = Names { nearest: &nearest, is_place: &is_place };
+    let mut metas = vec![];
+    for i in 0..30 {
+        let p = places[i % places.len()];
+        metas.push(gmeta(i, days_from_civil(2024, 1, 1) * 86400 + i as i64 * 20 * 86400, Some(p)));
+    }
+    let to_dir = |d: &str| if d == "C:\\X" { Some(("C".to_string(), "x7Qa_tmp".to_string())) } else { None };
+    let h = content_hints(&metas, &names, &to_dir);
+    assert_eq!(h.get(&("C".to_string(), "x7Qa_tmp".to_string())), Some(&"collect"));
+    // spójny krótki folder nie dostaje podpowiedzi
+    let few: Vec<_> = (0..6).map(|i| gmeta(i, days_from_civil(2024, 1, 1) * 86400 + i as i64 * 3600, Some((50.0, 19.9)))).collect();
+    assert!(content_hints(&few, &names, &to_dir).is_empty());
+    assert_eq!(sample_even(&(0..200).collect::<Vec<_>>(), 60).len(), 60);
 }
