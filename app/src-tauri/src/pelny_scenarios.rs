@@ -699,3 +699,35 @@ fn fuzz_accepted_plans_never_lose_content_and_hostile_plans_are_caught() {
     assert!(rejected > 0, "złośliwe plany powinny bywać odrzucane");
     let _ = accepted_hostile;
 }
+
+fn rec(rel: &str) -> FileRec {
+    FileRec { disk: "C".into(), rel: rel.into(), size: 10, mtime: T0, sha: Some(format!("h-{rel}")), cloud: false }
+}
+
+#[test]
+fn riders_include_fibo_json_and_originals_and_skip_ambiguous() {
+    let inv = Inventory::new(vec![
+        rec("A/IMG_1.jpg"),
+        rec("A/IMG_1.jpg.fibo.json"),
+        rec("A/.originals/IMG_1.jpg"),
+        rec("A/IMG_2.jpg"),
+        rec("A/IMG_2.cr2"),
+        rec("A/IMG_2.xmp"), // pasuje do dwóch zdjęć: nie jedzie za żadnym
+    ]);
+    let r = riders_of(&inv);
+    let owner = Key::new("C", "A/IMG_1.jpg");
+    assert_eq!(r.get(&Key::new("C", "A/IMG_1.jpg.fibo.json")), Some(&owner));
+    assert_eq!(r.get(&Key::new("C", "A/.originals/IMG_1.jpg")), Some(&owner));
+    assert!(!r.contains_key(&Key::new("C", "A/IMG_2.xmp")));
+}
+
+#[test]
+fn rider_dst_follows_photo_rename_and_originals_folder() {
+    let (s, d) = (Key::new("C", "A/IMG_1.jpg"), Key::new("C", "Porzadek/2023-11/IMG_1 (2).jpg"));
+    let j = rider_dst(&Key::new("C", "A/IMG_1.jpg.fibo.json"), &s, &d).unwrap();
+    assert_eq!(j.rel, "Porzadek/2023-11/IMG_1 (2).jpg.fibo.json");
+    let o = rider_dst(&Key::new("C", "A/.originals/IMG_1.jpg"), &s, &d).unwrap();
+    assert_eq!(o.rel, "Porzadek/2023-11/.originals/IMG_1 (2).jpg");
+    assert!(rider_dst(&Key::new("C", "B/IMG_1.jpg.fibo.json"), &s, &d).is_none());
+    assert!(rider_dst(&Key::new("D", "A/IMG_1.jpg.fibo.json"), &s, &d).is_none());
+}
