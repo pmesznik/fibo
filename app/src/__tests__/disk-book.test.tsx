@@ -17,6 +17,7 @@ vi.mock('@tauri-apps/api/core', () => ({
     if (cmd === 'book_connected') return [{ id: 'ser:CCCC-3333', root: 'H:\\', label: 'Nowy', total: 1e12, knownAs: null }]
     if (cmd === 'book_summary') return map
     if (cmd === 'book_singles') return [{ disk: 'ser:AAAA-1111', diskName: 'Zdjęcia 2019', rel: 'Rok/IMG_1.jpg', size: 4e6, mtime: 1, similar: 2 }]
+    if (cmd === 'book_search') return [{ disk: 'ser:AAAA-1111', diskName: 'Zdjęcia 2019', rel: 'Rok/Gdańsk.jpg', size: 4e6, mtime: 1_500_000_000, photo: true, disks: 1 }]
     if (cmd === 'book_copies') return [{ disk: 'ser:AAAA-1111', diskName: 'Zdjęcia 2019', rel: 'Rok/IMG_1.jpg', size: 4e6, mtime: 1, confirmed: true }]
     if (cmd === 'book_report') return 'RAPORT FIBO / Księga dysków'
     return null
@@ -75,5 +76,20 @@ describe('Księga dysków', () => {
     await screen.findByText('Księga dysków')
     // Zakładka niczego nie przenosi ani nie usuwa: tylko polecenia księgi.
     expect(invoked.every((i) => /^book_(state|disks|connected|summary|singles|copies|report|scan|ack)$/.test(i.cmd))).toBe(true)
+  })
+})
+
+describe('Szukaj w księdze', () => {
+  it('wysyła zapytanie z filtrami i pokazuje wyniki także z dysku odłączonego', async () => {
+    const { DiskBook } = await import('../DiskBook')
+    render(<DiskBook say={() => {}} />)
+    await screen.findByText('Zdjęcia 2019')
+    fireEvent.click(screen.getByRole('button', { name: 'Szukaj' }))
+    fireEvent.change(screen.getByLabelText('Szukaj'), { target: { value: 'gdansk' } })
+    fireEvent.change(screen.getByLabelText('Rodzaj'), { target: { value: '1' } })
+    fireEvent.submit(screen.getByLabelText('Szukaj').closest('form')!)
+    await screen.findByText('Rok/Gdańsk.jpg')
+    expect(invoked.find((i) => i.cmd === 'book_search')!.args).toMatchObject({ query: 'gdansk', kind: 1, disk: null })
+    expect(screen.getAllByText(/Zdjęcia 2019 \(odłączony\)/).length).toBeGreaterThan(0)
   })
 })
