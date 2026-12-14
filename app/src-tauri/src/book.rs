@@ -262,6 +262,11 @@ pub async fn book_singles(app: AppHandle, disk: Option<String>, limit: Option<us
 }
 
 #[tauri::command]
+pub async fn book_search(app: AppHandle, query: String, disk: Option<String>, kind: Option<u8>, from: Option<i64>, to: Option<i64>, limit: Option<usize>, offset: Option<usize>) -> Result<Vec<core::FoundRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || book(&app)?.search(&query, disk.as_deref(), kind.unwrap_or(0), from, to, limit.unwrap_or(100).min(500), offset.unwrap_or(0))).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn book_copies(app: AppHandle, disk: String, rel: String) -> Result<Vec<core::CopyRow>, String> {
     tauri::async_runtime::spawn_blocking(move || book(&app)?.copies_of(&disk, &rel)).await.map_err(|e| e.to_string())?
 }

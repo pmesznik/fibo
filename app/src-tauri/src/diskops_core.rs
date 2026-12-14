@@ -115,6 +115,8 @@ pub trait Env {
     }
     /// Trwały zapis kroku (plan, plik skopiowany i zweryfikowany, wynik operacji).
     fn checkpoint(&self, _rec: serde_json::Value) {}
+    /// Wołane po porównaniu z kopią, tuż przed ponownym sprawdzeniem źródła i usunięciem (w testach zmienia źródło w tym oknie).
+    fn after_compare(&self, _src: &Path) {}
     /// Strażnik ostatniej kopii (Księga dysków): sprawdzenia wykonywane tuż przed prawdziwym startem, nie przy samym planie, bo czytają pliki.
     fn guard_ops(&self, _ops: &[Op]) -> Vec<Check> {
         Vec::new()
@@ -764,6 +766,8 @@ fn one(env: &dyn Env, ctl: &Ctl, o: &Op, opt: &Options, leaf: &str, p: &mut Prog
     }
     // Do Kosza lub usunięcie: najpierw pełne porównanie z kopią, która zostaje.
     p.ev.phase = "verify".into();
+    // Stan źródła przed porównaniem: porównanie dużego katalogu trwa minuty, a plik dodany lub zmieniony w tym czasie nie może zniknąć razem z resztą.
+    let before: Vec<(PathBuf, u64, i64)> = files.iter().map(|f| (f.rel.clone(), f.size, f.modified)).collect();
     let a = tree_hash(src, ctl, |n| {
         p.ev.verified += n / 2;
         p.push(false)
@@ -776,6 +780,15 @@ fn one(env: &dyn Env, ctl: &Ctl, o: &Op, opt: &Options, leaf: &str, p: &mut Prog
         res.status = "failed".into();
         res.message = "zawartość różni się od kopii, która zostaje, więc nic nie usunięto".into();
         jlog(env, serde_json::json!({"op": "rozne", "zrodlo": o.source, "keeper": o.keeper}));
+        return Ok(res);
+    }
+    env.after_compare(src);
+    let now_state = walk_tree(src).map_err(|e| e.to_string())?;
+    let same = now_state.dirs == dirs && now_state.odd.is_empty() && now_state.files.len() == before.len() && now_state.files.iter().zip(&before).all(|(f, b)| f.rel == b.0 && f.size == b.1 && f.modified == b.2);
+    if !same {
+        res.status = "failed".into();
+        res.message = "katalog źródłowy zmienił się w trakcie porównania, więc nic nie usunięto: przeskanuj go ponownie".into();
+        jlog(env, serde_json::json!({"op": "zrodlo_zmienione_przed_usunieciem", "zrodlo": o.source}));
         return Ok(res);
     }
     jlog(env, serde_json::json!({"op": "porownanie_ok", "zrodlo": o.source, "keeper": o.keeper, "sha256": a}));
@@ -889,6 +902,19 @@ fn release(env: &dyn Env, src: &Path) -> Result<String, String> {
     Ok(format!("kopia zweryfikowana, oryginał w folderze {QUARANTINE}"))
 }
 
+
+/// Zwolnienie pojedynczego pliku (zdjęcia): Kosz systemu na dysku stałym, a na dysku bez Kosza (sieciowy, wymienny, chmura) albo gdy Kosz odmówi
+/// (np. ścieżka dłuższa niż 260 znaków) plik trafia do `_FIBO_do_usuniecia/pojedyncze` na tym samym dysku. Nic nie jest kasowane od razu.
+pub fn release_file(p: &Path, fixed: bool, trash: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
+    if fixed && trash(p).is_ok() {
+        return Ok(());
+    }
+    let q = volume_root(p).join(QUARANTINE).join("pojedyncze");
+    fs::create_dir_all(&q).map_err(|e| format!("kwarantanna: {e}"))?;
+    let leaf = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "plik".into());
+    let target = (0u32..).map(|i| if i == 0 { q.join(&leaf) } else { q.join(format!("{i}-{leaf}")) }).find(|t| !t.exists()).unwrap();
+    fs::rename(p, &target).map_err(|e| format!("kwarantanna: {e}"))
+}
 
 /* ===== Kwarantanna: podgląd i opróżnianie po sprawdzeniu, że kopia docelowa istnieje ===== */
 
@@ -1386,13 +1412,19 @@ mod tests {
         locked: Vec<PathBuf>,
         free: u64,
         trashed: RefCell<Vec<PathBuf>>,
+        add_file: RefCell<Option<PathBuf>>,
     }
     impl T {
         fn new(kind: DriveKind) -> T {
-            T { events: RefCell::new(vec![]), lines: RefCell::new(vec![]), kind, locked: vec![], free: 1 << 50, trashed: RefCell::new(vec![]) }
+            T { events: RefCell::new(vec![]), lines: RefCell::new(vec![]), kind, locked: vec![], free: 1 << 50, trashed: RefCell::new(vec![]), add_file: RefCell::new(None) }
         }
     }
     impl Env for T {
+        fn after_compare(&self, _: &Path) {
+            if let Some(f) = self.add_file.borrow_mut().take() {
+                fs::write(f, b"nowy plik z ostatniej chwili").unwrap();
+            }
+        }
         fn emit(&self, e: &Event) {
             self.events.borrow_mut().push(e.clone());
         }
@@ -1557,6 +1589,45 @@ mod tests {
         let rep = run(&env, &Ctl::default(), &[op], &o).unwrap();
         assert_eq!(rep.results[0].status, "done");
         assert!(!s.exists() && k.exists());
+    }
+
+    #[test]
+    fn delete_and_trash_refuse_when_source_changes_during_comparison() {
+        for action in [Action::Delete, Action::Trash] {
+            let r = tmp(if action == Action::Delete { "chg-del" } else { "chg-trash" });
+            let (s, k) = (r.join("kopia"), r.join("orig"));
+            mk(&s);
+            mk(&k);
+            let env = T::new(DriveKind::Fixed);
+            *env.add_file.borrow_mut() = Some(s.join("dodany.jpg"));
+            let op = Op { source: s.display().to_string(), keeper: k.display().to_string(), action };
+            let mut o = opts(None, After::Keep, false);
+            o.confirm = Some("USUŃ".into());
+            let rep = run(&env, &Ctl::default(), &[op], &o).unwrap();
+            assert_eq!(rep.results[0].status, "failed");
+            assert!(s.join("dodany.jpg").exists(), "plik dodany w trakcie porównania nie może zniknąć");
+            assert!(env.trashed.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn release_file_goes_to_quarantine_without_bin_and_never_deletes() {
+        let r = tmp("relfile");
+        mk(&r);
+        let f = r.join("a.jpg");
+        let called = RefCell::new(false);
+        let trash_ok = |_: &Path| -> Result<(), String> { *called.borrow_mut() = true; Ok(()) };
+        // Dysk bez Kosza: Kosz nie jest nawet wołany, plik ląduje w kwarantannie.
+        release_file(&f, false, &trash_ok).unwrap();
+        assert!(!*called.borrow() && !f.exists());
+        let q = volume_root(&f).join(QUARANTINE).join("pojedyncze");
+        assert!(q.join("a.jpg").exists());
+        // Kosz odmawia (np. za długa ścieżka): plik idzie do kwarantanny, a kolizja nazw nie nadpisuje.
+        fs::write(&f, b"drugi").unwrap();
+        let trash_fail = |_: &Path| -> Result<(), String> { Err("za długa ścieżka".into()) };
+        release_file(&f, true, &trash_fail).unwrap();
+        assert!(!f.exists() && q.join("1-a.jpg").exists() && q.join("a.jpg").exists());
+        let _ = fs::remove_dir_all(volume_root(&f).join(QUARANTINE));
     }
 
     #[test]

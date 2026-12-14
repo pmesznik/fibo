@@ -1883,18 +1883,25 @@ pub(crate) fn unique_target(dir: &Path, name: &str) -> PathBuf {
         .unwrap_or(first)
 }
 
-/// Przenosi plik; między dyskami (rename zawodzi) kopiuje, sprawdza rozmiar i dopiero wtedy usuwa źródło.
+/// Przenosi plik; nigdy niczego nie nadpisuje. Gdy zmiana nazwy nie jest możliwa (inny dysk, plik zajęty), kopiuje z pełną weryfikacją SHA-256
+/// (suma przy czytaniu źródła i jeszcze raz z dysku docelowego), a oryginał kasuje dopiero po zgodności. Sam rozmiar pliku nie wystarcza:
+/// uszkodzona kopia o tym samym rozmiarze (dysk sieciowy, chmura) nie może być powodem do skasowania oryginału.
 fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if dst.exists() {
+        return Err("miejsce docelowe jest zajęte".into());
+    }
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    fs::copy(src, dst).map_err(|e| e.to_string())?;
-    let same = fs::metadata(src).map(|m| m.len()).ok() == fs::metadata(dst).map(|m| m.len()).ok();
-    if !same {
-        let _ = fs::remove_file(dst);
-        return Err("Kopia pliku jest niepełna, źródło zostało nietknięte".into());
+    move_by_copy(src, dst, &|s, d| diskops_core::copy_verified(s, d, &diskops_core::Ctl::default(), |_, _| {}).map(|_| ()))
+}
+
+/// Przeniesienie przez kopię. `copy` musi zwrócić Ok tylko wtedy, gdy kopia w `dst` została sprawdzona sumą SHA-256; przy błędzie `dst` nie zostaje, a źródło jest nietknięte.
+fn move_by_copy(src: &Path, dst: &Path, copy: &dyn Fn(&Path, &Path) -> Result<(), String>) -> Result<(), String> {
+    if let Err(e) = copy(src, dst) {
+        return Err(format!("Kopia nie przeszła weryfikacji, oryginał został nietknięty: {e}"));
     }
-    fs::remove_file(src).map_err(|e| e.to_string())
+    fs::remove_file(src).map_err(|e| format!("Kopia jest sprawdzona, ale nie udało się usunąć oryginału: {e}"))
 }
 
 /// Pliki towarzyszące zdjęciu idą razem z nim: XMP (własny albo cudzy), plik z edycją nieniszczącą (`.fibo.json`) oraz, przy przenoszeniu,
@@ -2817,10 +2824,18 @@ async fn restore_hidden(app: tauri::AppHandle) -> Result<usize, String> {
 /// a od 20 zdjęć trzeba przekazać słowo potwierdzenia. Nigdy nie usuwamy całych folderów.
 #[tauri::command]
 fn trash_photos(state: State<'_, AppState>, ids: Vec<i64>, confirm: Option<String>) -> Result<usize, String> {
-    trash_photos_core(&state, ids, confirm, &|p| trash::delete(p).map_err(|e| e.to_string()))
+    trash_photos_core(&state, ids, confirm, &release_to_bin)
 }
 
 /// Logika usuwania z wymiennym „usuwaczem” (w programie Kosz Windows, w testach zwykłe usunięcie z katalogu tymczasowego).
+/// Kosz Windows na dysku stałym, a na dysku bez Kosza (sieciowy, wymienny, chmura) albo gdy Kosz odmówi, folder `_FIBO_do_usuniecia/pojedyncze` na tym samym dysku:
+/// „Kosz” nigdy nie oznacza cichego, trwałego skasowania.
+pub(crate) fn release_to_bin(p: &str) -> Result<(), String> {
+    let path = Path::new(p);
+    let fixed = diskops::sys::kind(&diskops_core::volume_root(path)) == diskops_core::DriveKind::Fixed;
+    diskops_core::release_file(path, fixed, &|p| trash::delete(p).map_err(|e| e.to_string()))
+}
+
 fn trash_photos_core(state: &AppState, ids: Vec<i64>, confirm: Option<String>, del: &dyn Fn(&str) -> Result<(), String>) -> Result<usize, String> {
     let mut ids = ids;
     ids.sort_unstable();
@@ -2984,6 +2999,30 @@ fn set_favorite(state: State<'_, AppState>, id: i64, favorite: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_file_never_overwrites_and_keeps_source_when_copy_fails() {
+        let dir = std::env::temp_dir().join("fibo-movefile-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a.jpg"), dir.join("b.jpg"), dir.join("c.jpg"));
+        fs::write(&a, b"original").unwrap();
+        fs::write(&b, b"cudzy").unwrap();
+        // Zajęty cel: nic nie jest nadpisywane, źródło zostaje.
+        assert!(move_file(&a, &b).is_err());
+        assert_eq!(fs::read(&b).unwrap(), b"cudzy");
+        assert!(a.exists());
+        // Kopia, która nie przeszła weryfikacji (np. inna suma): oryginał nietknięty.
+        let bad = |_: &Path, _: &Path| -> Result<(), String> { Err("suma kontrolna kopii się nie zgadza".into()) };
+        let e = move_by_copy(&a, &c, &bad).unwrap_err();
+        assert!(e.contains("nietknięty") && a.exists() && !c.exists());
+        // Kopia zweryfikowana (SHA-256 z dysku): oryginał dopiero teraz znika.
+        let good = |s: &Path, d: &Path| diskops_core::copy_verified(s, d, &diskops_core::Ctl::default(), |_, _| {}).map(|_| ());
+        move_by_copy(&a, &c, &good).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read(&c).unwrap(), b"original");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn export_formats_are_validated_and_encoded() {
@@ -4295,7 +4334,7 @@ fn main() {
             dbcare::start(app.handle().clone(), dir.join("library.db"), dir.clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![list_roots, remove_root, rescan_roots, list_albums, create_album, rename_album, set_album_hidden, put_thumbnail, set_credits, color::index_colors, get_skip_gif_png, set_skip_gif_png, detect_cards, rotate::rotate_photos, list_album_order, set_album_order, open_photo_external, delete_album, add_to_album, remove_from_album, rename_photo, move_photos, get_sidecar_enabled, set_sidecar_enabled, export_sidecars, import_sidecars, scan_folder, refresh_library, find_duplicates, trash_photos, dups::trash_duplicates, dupmove::move_duplicates, export_photos, set_location, rename_batch, import_photos, gallery::export_gallery, gallery::export_gpx, gallery::export_gif, pdf::export_pdf, check::check_files, list_smart, save_smart, delete_smart, gallery::rename_folder, locks::list_locked, locks::set_folder_locked, set_date, shift_dates, set_caption, photo_exif, list_props, set_props, people::photo_people, people::unassign_faces, people::set_faces_autolearn, people::photo_face_boxes, people::shared_photos, people::add_manual_face, people::reassign_person_faces, backup::backup_library, photos_backup::backup_photos, backup::restore_library, hide_photos, hidden_count, restore_hidden, people::faces_status, people::set_faces_enabled, people::faces_start, people::faces_stop, people::faces_regroup, people::faces_reanalyze, people::faces_delete_all, people::list_people, people::person_photos, people::person_faces, people::set_person_cover, people::rename_person, people::merge_people, people::merge_suggestions, people::person_face_cards, people::photo_face_stats, calendar::save_calendar_pdf, calendar::save_book_pdf, people::confirm_faces, people::move_faces, people::reject_person_in_photos, people::move_person_faces, people::reject_faces, people::delete_person, people::restore_rejected_faces, people::ignore_person, people::split_person, picasa::picasa_scan, picasa::picasa_import, list_photos, thumbnail, thumbnail_data, people::face_crop, places::fill_places, film::save_film, merge::merge_photos, pano::stitch_panorama, ocr::ocr_status, ocr::ocr_start, ocr::ocr_stop, ocr::ocr_search, clip::clip_suggest_tags, quality::quality_scan, add_dropped, watcher::watch_roots, set_iptc, cache::thumb_cache_info, cache::thumb_cache_clear, watermark::save_watermark_text, organize::organize_plan, organize::organize_apply, organize::organize_last, organize::organize_undo, edits::get_edit, edits::save_edit_recipe, edits::put_edit_thumbnail, edits::delete_edit, edits::list_edit_history, edits::get_edit_version, set_rating, set_flag, set_label, rawdev::develop_raw, clip::clip_status, clip::clip_start, clip::clip_stop, clip::clip_search, set_favorite, add_tag, remove_tag, delete_tag, save_edit, save_collage, read_image, read_audio, has_original, restore_original, diskops::diskops_drives, diskops::diskops_plan, diskops::diskops_start, diskops::diskops_control, diskops::diskops_running, diskops::diskops_scan, diskops::diskops_scan_cancel, diskops::diskops_state, diskops::diskops_ack, diskops::diskops_scan_control, diskops::diskops_blocked, diskops::diskops_gone, diskops::diskops_session_save, diskops::diskops_session_info, diskops::diskops_session_resume, diskops::diskops_session_discard, diskops::diskops_quarantine_list, diskops::diskops_quarantine_empty, diskops::diskops_report_save, geo::geo_scan, geo::geo_control, geo::geo_state, geo::geo_result, geo::geo_regroup, geo::geo_set_dir_kind, geo::geo_set_excluded, geo::geo_merge, geo::geo_split, geo::geo_group_files, book::book_state, book::book_ack, book::book_disks, book::book_connected, book::book_summary, book::book_singles, book::book_copies, book::book_rename, book::book_forget, book::book_report, book::book_scan, book::book_control, book::book_guard, pelny::pelny_state, pelny::pelny_stage, pelny::pelny_analyze, pelny::pelny_dirs, pelny::pelny_set_dirs, pelny::pelny_apply_hints, pelny::pelny_set_options, pelny::pelny_build, pelny::pelny_steps, pelny::pelny_dry_run, pelny::pelny_cancel, pelny::pelny_report, pelny::pelny_reset, pelny::pelny_backup_state, pelny::pelny_backup_start, pelny::pelny_backup_control, pelny::pelny_exec_state, pelny::pelny_exec_start, pelny::pelny_exec_control, pelny::pelny_exec_decide, pelny::pelny_verify, pelny::pelny_undo])
+        .invoke_handler(tauri::generate_handler![list_roots, remove_root, rescan_roots, list_albums, create_album, rename_album, set_album_hidden, put_thumbnail, set_credits, color::index_colors, get_skip_gif_png, set_skip_gif_png, detect_cards, rotate::rotate_photos, list_album_order, set_album_order, open_photo_external, delete_album, add_to_album, remove_from_album, rename_photo, move_photos, get_sidecar_enabled, set_sidecar_enabled, export_sidecars, import_sidecars, scan_folder, refresh_library, find_duplicates, trash_photos, dups::trash_duplicates, dupmove::move_duplicates, export_photos, set_location, rename_batch, import_photos, gallery::export_gallery, gallery::export_gpx, gallery::export_gif, pdf::export_pdf, check::check_files, list_smart, save_smart, delete_smart, gallery::rename_folder, locks::list_locked, locks::set_folder_locked, set_date, shift_dates, set_caption, photo_exif, list_props, set_props, people::photo_people, people::unassign_faces, people::set_faces_autolearn, people::photo_face_boxes, people::shared_photos, people::add_manual_face, people::reassign_person_faces, backup::backup_library, photos_backup::backup_photos, backup::restore_library, hide_photos, hidden_count, restore_hidden, people::faces_status, people::set_faces_enabled, people::faces_start, people::faces_stop, people::faces_regroup, people::faces_reanalyze, people::faces_delete_all, people::list_people, people::person_photos, people::person_faces, people::set_person_cover, people::rename_person, people::merge_people, people::merge_suggestions, people::person_face_cards, people::photo_face_stats, calendar::save_calendar_pdf, calendar::save_book_pdf, people::confirm_faces, people::move_faces, people::reject_person_in_photos, people::move_person_faces, people::reject_faces, people::delete_person, people::restore_rejected_faces, people::ignore_person, people::split_person, picasa::picasa_scan, picasa::picasa_import, list_photos, thumbnail, thumbnail_data, people::face_crop, places::fill_places, film::save_film, merge::merge_photos, pano::stitch_panorama, ocr::ocr_status, ocr::ocr_start, ocr::ocr_stop, ocr::ocr_search, clip::clip_suggest_tags, quality::quality_scan, add_dropped, watcher::watch_roots, set_iptc, cache::thumb_cache_info, cache::thumb_cache_clear, watermark::save_watermark_text, organize::organize_plan, organize::organize_apply, organize::organize_last, organize::organize_undo, edits::get_edit, edits::save_edit_recipe, edits::put_edit_thumbnail, edits::delete_edit, edits::list_edit_history, edits::get_edit_version, set_rating, set_flag, set_label, rawdev::develop_raw, clip::clip_status, clip::clip_start, clip::clip_stop, clip::clip_search, set_favorite, add_tag, remove_tag, delete_tag, save_edit, save_collage, read_image, read_audio, has_original, restore_original, diskops::diskops_drives, diskops::diskops_plan, diskops::diskops_start, diskops::diskops_control, diskops::diskops_running, diskops::diskops_scan, diskops::diskops_scan_cancel, diskops::diskops_state, diskops::diskops_ack, diskops::diskops_scan_control, diskops::diskops_blocked, diskops::diskops_gone, diskops::diskops_session_save, diskops::diskops_session_info, diskops::diskops_session_resume, diskops::diskops_session_discard, diskops::diskops_quarantine_list, diskops::diskops_quarantine_empty, diskops::diskops_report_save, geo::geo_scan, geo::geo_control, geo::geo_state, geo::geo_result, geo::geo_regroup, geo::geo_set_dir_kind, geo::geo_set_excluded, geo::geo_merge, geo::geo_split, geo::geo_group_files, book::book_state, book::book_ack, book::book_disks, book::book_connected, book::book_summary, book::book_singles, book::book_search, book::book_copies, book::book_rename, book::book_forget, book::book_report, book::book_scan, book::book_control, book::book_guard, pelny::pelny_state, pelny::pelny_stage, pelny::pelny_analyze, pelny::pelny_dirs, pelny::pelny_set_dirs, pelny::pelny_apply_hints, pelny::pelny_set_options, pelny::pelny_build, pelny::pelny_steps, pelny::pelny_dry_run, pelny::pelny_cancel, pelny::pelny_report, pelny::pelny_reset, pelny::pelny_backup_state, pelny::pelny_backup_start, pelny::pelny_backup_control, pelny::pelny_exec_state, pelny::pelny_exec_start, pelny::pelny_exec_control, pelny::pelny_exec_decide, pelny::pelny_verify, pelny::pelny_undo])
         .build(tauri::generate_context!())
         .expect("błąd uruchomienia aplikacji")
         .run(|app, event| {

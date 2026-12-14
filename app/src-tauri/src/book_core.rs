@@ -237,6 +237,19 @@ pub struct CopyRow {
     pub confirmed: bool,
 }
 
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundRow {
+    pub disk: String,
+    pub disk_name: String,
+    pub rel: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub photo: bool,
+    /// Na ilu dyskach jest ta zawartość (0: jeszcze niepoliczone).
+    pub disks: u32,
+}
+
 /// Odległość Hamminga odcisków, do której zdjęcia uznajemy za podobne (z 64 bitów).
 pub const SIMILAR_DISTANCE: u32 = 6;
 
@@ -521,6 +534,37 @@ impl Book {
                 r
             })
             .collect())
+    }
+
+    /// Szukanie w księdze po nazwie i ścieżce (wszystkie słowa, bez wielkości liter i polskich znaków), także na dyskach odłączonych. Tylko odczyt.
+    /// kind: 1 zdjęcia, 2 filmy, inne wartości wszystko; from/to: czas pliku (sekundy, włącznie).
+    pub fn search(&self, query: &str, disk: Option<&str>, kind: u8, from: Option<i64>, to: Option<i64>, limit: usize, offset: usize) -> Result<Vec<FoundRow>, String> {
+        let words: Vec<String> = crate::geo_core::fold(query).split_whitespace().map(String::from).collect();
+        if words.is_empty() && disk.is_none() && from.is_none() && to.is_none() && kind == 0 {
+            return Ok(vec![]);
+        }
+        let c = self.conn()?;
+        let mut st = c
+            .prepare("SELECT f.disk, d.name, f.disp, f.size, f.mtime, f.kind, f.nd FROM files f JOIN disks d ON d.id=f.disk WHERE (?1 IS NULL OR f.disk=?1) AND f.mtime>=?2 AND f.mtime<=?3 AND (?4=0 OR f.kind=(?4=1)) ORDER BY f.mtime DESC, f.disp")
+            .map_err(e2s)?;
+        let mut q = st.query(params![disk, from.unwrap_or(i64::MIN), to.unwrap_or(i64::MAX), kind as i64]).map_err(e2s)?;
+        let (mut out, mut skipped) = (Vec::new(), 0usize);
+        while let Some(r) = q.next().map_err(e2s)? {
+            let disp: String = r.get(2).map_err(e2s)?;
+            let low = crate::geo_core::fold(&disp);
+            if !words.iter().all(|w| low.contains(w.as_str())) {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            out.push(FoundRow { disk: r.get(0).map_err(e2s)?, disk_name: r.get(1).map_err(e2s)?, rel: disp, size: r.get::<_, i64>(3).map_err(e2s)? as u64, mtime: r.get(4).map_err(e2s)?, photo: r.get::<_, i64>(5).map_err(e2s)? != 0, disks: r.get::<_, i64>(6).map_err(e2s)? as u32 });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Wszystkie znane kopie pliku: ten sam pełny SHA-256 (potwierdzone) albo ten sam odcisk (czeka na potwierdzenie).

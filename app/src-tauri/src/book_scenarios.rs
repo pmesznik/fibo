@@ -654,3 +654,26 @@ fn report_has_disks_map_and_timings() {
     assert!(txt.contains("czas ostatniego skanu"), "{txt}");
     assert!(txt.contains("jedyne.jpg"));
 }
+
+#[test]
+fn search_finds_by_name_and_path_on_offline_disks_without_touching_files() {
+    let t = Tree::new("search");
+    let (a, b) = (t.dir("A"), t.dir("B"));
+    put(&a, "Łódź zima.jpg", &blob(1, 3000));
+    put(&b, "wakacje.jpg", &blob(2, 3000));
+    let v = Fake::new();
+    v.add("a", &a);
+    v.add("b", &b);
+    let book = t.book();
+    scan(&book, &v, &[&a, &b]);
+    v.set_online("a", false);
+    let n = |q: &str, d: Option<&str>| book.search(q, d, 0, None, None, 50, 0).unwrap().len();
+    assert_eq!(n("lodz ZIMA", None), 1); // bez polskich znaków i wielkości liter, dysk odłączony
+    assert_eq!(n("jpg", None), 2);
+    assert_eq!(n("jpg", Some("b")), 1);
+    assert_eq!(n("", None), 0); // puste zapytanie nie zwraca całej księgi
+    assert_eq!(book.search("jpg", None, 2, None, None, 50, 0).unwrap().len(), 0); // filtr: filmy
+    assert_eq!(book.search("jpg", None, 1, Some(i64::MAX), None, 50, 0).unwrap().len(), 0); // data
+    assert_eq!(book.search("jpg", None, 1, None, None, 1, 1).unwrap().len(), 1); // paginacja
+    assert!(a.join("Łódź zima.jpg").exists());
+}

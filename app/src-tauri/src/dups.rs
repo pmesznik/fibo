@@ -189,7 +189,7 @@ pub fn trash_duplicates_core(
 #[tauri::command]
 pub fn trash_duplicates(state: State<'_, AppState>, items: Vec<DupDelete>, allow_similar: bool, confirm: Option<String>) -> Result<DupTrashReport, String> {
     let log = state.thumbs.parent().map(|d| d.join(LOG_NAME));
-    trash_duplicates_core(&state, &items, allow_similar, confirm, &|p| trash::delete(p).map_err(|e| e.to_string()), log.as_deref())
+    trash_duplicates_core(&state, &items, allow_similar, confirm, &crate::release_to_bin, log.as_deref())
 }
 
 #[cfg(test)]
