@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { runQuick } from './pelnyQuick'
 import { ProgressPanel } from './ProgressPanel'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
-  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetFolderName, pelnyProposals, pelnySetSkip, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
-  type BookDisk, type BookEvent, type PelnyBackup, type PelnyEmptyRow, type PelnyProposal, type PelnySweep, type PelnyExec, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
+  pelnyAnalyze, pelnyApplyHints, pelnyDirCopies, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetFolderName, pelnyProposals, pelnySetSkip, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
+  type BookDisk, type BookEvent, type PelnyBackup, type PelnyEmptyRow, type PelnyProposal, type PelnySweep, type PelnyExec, type PelnyDir, type PelnyDirCopies, type PelnyRole, type PelnyStep, type PelnyView,
 } from './api'
 
 /**
@@ -124,7 +124,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
       <div className="sec" style={{ borderColor: 'var(--accent)' }}>
         <b>Jedno kliknięcie</b>
         <p className="muted" style={{ margin: '4px 0 8px', fontSize: 13 }}>Program zeskanuje wszystkie podłączone dyski, znajdzie duplikaty i foldery zbiorcze, zaproponuje wyjazdy, wydarzenia i foldery lat i zrobi próbę na sucho. Tylko odczyt i plan: nic nie jest przenoszone, kopiowane ani usuwane, dopóki sam tego nie zatwierdzisz w kolejnych etapach.</p>
-        <button className="hook" disabled={!!busy || !!scan || online.length === 0} onClick={quick}>Przeanalizuj wszystko i przygotuj plan</button>
+        <button className="hook" title="Skanuje podłączone dyski, szuka duplikatów i buduje plan z próbą na sucho. Tylko odczyt, nic nie jest zmieniane." disabled={!!busy || !!scan || online.length === 0} onClick={quick}>Przeanalizuj wszystko i przygotuj plan</button>
         {quickStep && <span className="muted" role="status" style={{ marginLeft: 10, fontSize: 13 }}>{quickStep}</span>}
         {quickNote && <p role="status" style={{ margin: '8px 0 0' }}>{quickNote}</p>}
       </div>
@@ -147,7 +147,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
               {d.cloud > 0 && <span className="chip sm">{fmt(d.cloud)} tylko w chmurze (nie ruszane)</span>}
               {!d.online && <span className="chip sm">nie weźmie udziału</span>}
             </div>
-            <button className="hook" disabled={!d.online || !!scan || !d.nowAt} onClick={() => startScan(d.nowAt as string, d.name)}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
+            <button className="hook" disabled={!d.online || !!scan || !d.nowAt} title="Czyta ten dysk i zapisuje jego spis. Nie zmienia, nie przenosi i nie usuwa żadnego pliku." onClick={() => startScan(d.nowAt as string, d.name)}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
           </div>
         ))}
       </div>
@@ -172,7 +172,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
       {view.stale.analysis && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>Księga dysków zmieniła się po tej analizie (nowy skan). Wyniki mogą być nieaktualne. Twoje wybory zostały zachowane. <button className="hook" disabled={!!busy} onClick={analyze}>Przelicz analizę</button></div></div>}
       <div style={{ display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fill,minmax(210px,1fr))' }}>
         <div className="kpi"><small>Pliki w analizie</small><b>{fmt(a.files)}</b><em>{size(a.bytes)} na {fmt(a.disks)} dyskach</em></div>
-        <div className="kpi"><small>Duplikaty</small><b>{fmt(a.dupExtraFiles)}</b><em>nadmiarowych plików w {fmt(a.dupGroups)} zdjęciach, {size(a.dupExtraBytes)} do odzyskania</em></div>
+        <div className="kpi"><small>Duplikaty</small><b>{fmt(a.dupExtraFiles)}</b><em>nadmiarowych plików w {fmt(a.dupGroups)} zdjęciach, {size(a.dupExtraBytes)} do odzyskania. Gdzie dokładnie leżą kopie, pokaże tabela poniżej (przycisk „Gdzie są kopie”).</em></div>
         <div className="kpi"><small>Jedyne egzemplarze</small><b>{fmt(a.singleFiles)}</b><em>{size(a.singleBytes)}: tych pilnujemy najbardziej</em></div>
         <div className="kpi"><small>Nie ruszane</small><b>{fmt(a.unchecked + a.cloud)}</b><em>{fmt(a.unchecked)} bez pełnego SHA-256, {fmt(a.cloud)} tylko w chmurze</em></div>
       </div>
@@ -232,8 +232,8 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
       {p && view.stale.plan && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>Ten plan powstał przed ostatnią zmianą decyzji albo analizy. Zbuduj go ponownie, zanim uwierzysz w liczby poniżej.</div></div>}
       <div className="sec">
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button className="hook" disabled={!!busy} onClick={async () => apply(await run('Buduję plan…', pelnyBuild))}>{p ? 'Zbuduj plan ponownie' : 'Zbuduj plan'}</button>
-          <button disabled={!!busy || !p} onClick={async () => { const v = await run('Próba na sucho: czytam dyski…', pelnyDryRun); apply(v) }}>Próba na sucho</button>
+          <button className="hook" title="Układa listę kroków na papierze i sprawdza ją. Nie rusza żadnych plików." disabled={!!busy} onClick={async () => apply(await run('Buduję plan…', pelnyBuild))}>{p ? 'Zbuduj plan ponownie' : 'Zbuduj plan'}</button>
+          <button title="Czyta pliki i sprawdza, czy każdy krok planu da się wykonać. Niczego nie zmienia." disabled={!!busy || !p} onClick={async () => { const v = await run('Próba na sucho: czytam dyski…', pelnyDryRun); apply(v) }}>Próba na sucho</button>
           {busy.startsWith('Próba') && <button className="danger" onClick={() => pelnyCancel()}>Przerwij</button>}
           {busy && busy !== 'stage' && busy !== 'opt' && <span className="muted" role="status">{busy}</span>}
         </div>
@@ -294,6 +294,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   return (
     <div className="dc" style={{ paddingBottom: 90 }}>
       {stepper}
+      <StageGuide stage={stage} />
       {busy.endsWith('…') && !scan && (
         <ProgressPanel key={busy} title={quickStep ? `${busy} ${quickStep}` : busy} indeterminate
           onCancel={busy.startsWith('Próba') ? () => pelnyCancel() : undefined} cancelLabel="Przerwij próbę"
@@ -321,11 +322,69 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
           {view.plan ? ` · plan v${view.plan.version}: ${fmt(view.plan.moves)} przeniesień, ${fmt(view.plan.dups)} duplikatów` : ''}
         </span>
         <span style={{ flex: 1 }} />
-        {view.plan && <button disabled={!!busy} onClick={showReport}>Raport tekstowy</button>}
-        {view.analysis && !resetAsk && <button disabled={!!busy} onClick={() => setResetAsk(true)}>Zacznij od nowa</button>}
+        {view.plan && <button title="Pokazuje raport do skopiowania. Nic nie zmienia." disabled={!!busy} onClick={showReport}>Raport tekstowy</button>}
+        {view.analysis && !resetAsk && <button title="Czyści wybory i plan w kreatorze. Dyski, pliki i Księga dysków zostają bez zmian." disabled={!!busy} onClick={() => setResetAsk(true)}>Zacznij od nowa</button>}
         {resetAsk && <><span className="muted" style={{ fontSize: 13 }}>Wybory i plan znikną (dyski i księga zostają bez zmian).</span><button className="danger" onClick={async () => { setResetAsk(false); apply(await run('reset', pelnyReset)); setPick(new Set()) }}>Tak, zacznij od nowa</button><button onClick={() => setResetAsk(false)}>Nie</button></>}
         {next}
       </div></div>
+    </div>
+  )
+}
+
+/* ===== Na każdym etapie: co się dzieje, co zrobi następny krok, czy coś zostanie zmienione ===== */
+const GUIDE: Record<number, [string, string, string, boolean]> = {
+  1: ['Wybierasz dyski do porządkowania. „Skanuj” czyta wskazany dysk i zapisuje jego spis (nazwy, rozmiary, odciski SHA-256).', '„Dalej: analiza” porównuje pliki z zapisanego spisu i szuka duplikatów. Nie czyta dysków od nowa.', 'Nic na dyskach nie zostanie zmienione. Skan i analiza tylko czytają.', false],
+  2: ['Oglądasz wyniki analizy: ile jest plików, duplikatów i jedynych egzemplarzy oraz w których folderach są kopie.', '„Dalej: decyzje” otwiera ustawienia. Nic jeszcze nie liczy ani nie rusza.', 'Nic na dyskach nie zostanie zmienione.', false],
+  3: ['Decydujesz, które foldery zachować, które zbierać do uporządkowanych folderów, a które wykluczyć.', '„Dalej: zbuduj plan” układa listę kroków na papierze (przeniesienia i duplikaty) i sprawdza ją jako całość.', 'Nic na dyskach nie zostanie zmienione. Decyzje są zapisane tylko w programie.', false],
+  4: ['Plan to lista kroków do wykonania. „Próba na sucho” czyta pliki i sprawdza, czy każdy krok dałoby się wykonać.', '„Dalej: kopia zapasowa” przygotowuje zapasową kopię jedynych egzemplarzy, które plan przeniesie.', 'Nic na dyskach nie zostanie zmienione. Plan i próba działają tylko na papierze i w odczycie.', false],
+  5: ['Kopia zapasowa kopiuje jedyne egzemplarze, które plan przeniesie, na wskazany dysk i sprawdza je SHA-256.', '„Dalej: wykonanie” pozwala wreszcie ruszyć zdjęcia, ale dopiero po Twoim potwierdzeniu.', 'Zapisujemy tylko nowe kopie w folderze „_FIBO_kopia”. Oryginały nie są ruszane ani usuwane.', false],
+  6: ['Tu plan jest wykonywany: zdjęcia są przenoszone, a duplikaty odkładane do kwarantanny. Start dopiero po zaznaczeniu zgody.', '„Dalej: weryfikacja” sprawdza wynik i pozwala wszystko cofnąć.', 'TAK, po kliknięciu „Zacznij wykonanie” pliki zostaną przeniesione, a duplikaty trafią do folderu „_FIBO_do_usuniecia”. Nic nie jest kasowane na stałe i można to cofnąć.', true],
+  7: ['Weryfikacja sprawdza SHA-256 przeniesionych plików. Tu też możesz cofnąć wykonanie i posprzątać puste foldery.', 'To ostatni etap. Trwałe kasowanie kwarantanny jest osobną, jawną decyzją poza kreatorem.', 'Weryfikacja i raport tylko czytają. „Cofnij” przywraca pliki na stare miejsca. „Usuń zaznaczone do Kosza” usuwa tylko puste foldery z Twojej listy.', true],
+}
+function StageGuide({ stage }: { stage: number }) {
+  const g = GUIDE[stage]
+  if (!g) return null
+  return (
+    <div className={`verdict ${g[3] ? 'warn' : 'ok'}`} role="note" aria-label="Co dzieje się na tym etapie" style={{ display: 'block' }}>
+      <div><b>Co się teraz dzieje:</b> {g[0]}</div>
+      <div><b>Co zrobi następny krok:</b> {g[1]}</div>
+      <div><b>Czy coś zostanie zmienione:</b> {g[2]}</div>
+    </div>
+  )
+}
+
+/* ===== Gdzie są kopie plików z folderu ===== */
+function CopiesPanel({ disk, dir, dname, onErr, planStamp }: { disk: string; dir: string; dname: (id: string) => string; onErr: (e: string) => void; planStamp: string }) {
+  const [c, setC] = useState<PelnyDirCopies | null>(null)
+  useEffect(() => { let on = true; setC(null); pelnyDirCopies(disk, dir).then((x) => { if (on) setC(x) }).catch((e) => onErr(String(e))); return () => { on = false } }, [disk, dir, planStamp, onErr])
+  if (!c) return <p className="muted" role="status">Szukam, gdzie leżą kopie…</p>
+  const here = `${dname(disk)}: ${dir || '(korzeń dysku)'}`
+  return (
+    <div className="sec" style={{ margin: '4px 0' }}>
+      <b>{fmt(c.filesWithCopy)} {c.filesWithCopy === 1 ? 'plik' : 'plików'} z folderu „{here}” ma kopie w tych miejscach:</b>
+      {c.places.length === 0 && <p className="muted" style={{ margin: '6px 0 0' }}>Brak kopii na podłączonych dyskach.</p>}
+      <table style={{ marginTop: 6 }}>
+        <thead><tr><th scope="col">Dysk i folder z kopiami</th><th scope="col" className="n">Plików z tego folderu</th>{c.planKnown && <th scope="col">Co zrobi plan</th>}</tr></thead>
+        <tbody>
+          {c.places.map((p) => (
+            <tr key={`${p.disk}|${p.dir}`}>
+              <td><bdi className="mono">{dname(p.disk)}: {p.dir || '(korzeń dysku)'}</bdi>{p.disk === disk && p.dir === dir && <span className="chip sm" style={{ marginLeft: 6 }}>ten sam folder</span>}</td>
+              <td className="n">{fmt(p.files)} ({size(p.bytes)})</td>
+              {c.planKnown && <td style={{ fontSize: 13 }}>
+                {p.quarantineHere > 0 && <div>{fmt(p.quarantineHere)} z oglądanego folderu pójdzie do kwarantanny, a kopia zostaje tam.</div>}
+                {p.quarantineThere > 0 && <div>{fmt(p.quarantineThere)} z tamtego folderu pójdzie do kwarantanny, a kopia zostaje w oglądanym folderze.</div>}
+                {p.quarantineHere === 0 && p.quarantineThere === 0 && <span className="muted">nic nie jest ruszane</span>}
+              </td>}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!c.planKnown && <p className="muted" style={{ fontSize: 13, margin: '6px 0 0' }}>Plan jeszcze nie jest zbudowany albo jest nieaktualny, więc nie wiadomo, które kopie zostaną, a które pójdą do kwarantanny. Zobaczysz to w etapie „Plan”. Nic nie jest teraz zmieniane.</p>}
+      {c.samples.length > 0 && <>
+        <p style={{ margin: '10px 0 4px' }}><b>Przykładowe pliki i pełne ścieżki ich kopii</b> <span className="muted">(pierwsze {c.samples.length})</span></p>
+        <ul style={{ margin: 0, paddingLeft: 18 }}>
+          {c.samples.map((s) => <li key={s.name} style={{ fontSize: 13 }}><bdi className="mono">{s.name}</bdi> ({size(s.size)}) ma kopię w: {s.others.map(([d, r], i) => <span key={i}>{i > 0 ? '; ' : ''}<bdi className="mono">{dname(d)}: {r}</bdi></span>)}</li>)}
+        </ul></>}
     </div>
   )
 }
@@ -338,6 +397,7 @@ function DirTable({ view, disks, onView, onErr, onlyCopiesDefault }: { view: Pel
   const [disk, setDisk] = useState('')
   const [copies, setCopies] = useState(!!onlyCopiesDefault)
   const [decided, setDecided] = useState(false)
+  const [open, setOpen] = useState<string | null>(null)
   const PAGE = 100
   const load = useCallback(async (offset: number) => {
     try {
@@ -365,17 +425,23 @@ function DirTable({ view, disks, onView, onErr, onlyCopiesDefault }: { view: Pel
       </div>
       {rows.length === 0 && <p className="muted">Brak folderów dla tego filtra.</p>}
       <table>
-        <thead><tr><th>Folder</th><th className="n">Pliki</th><th className="n">z kopią</th><th className="n">jedyne</th><th style={{ width: 230 }}>Decyzja</th></tr></thead>
+        <caption className="muted" style={{ textAlign: 'left', fontSize: 13, paddingBottom: 6 }}>Liczby przy folderze to liczby plików. „Z kopią” to pliki, które mają identyczną kopię (ten sam SHA-256) w innym miejscu, „bez kopii” to jedyne egzemplarze. Kliknij „Gdzie są kopie”, żeby zobaczyć dokładnie gdzie.</caption>
+        <thead><tr><th scope="col">Folder</th><th scope="col" className="n" title="Wszystkie pliki w tym folderze, bez podfolderów">Plików w folderze</th><th scope="col" className="n" title="Pliki mające identyczną kopię w innym miejscu">Z kopią gdzie indziej</th><th scope="col" className="n" title="Pliki, których nie ma nigdzie indziej">Bez kopii</th><th scope="col" style={{ width: 230 }}>Decyzja</th></tr></thead>
         <tbody>
           {rows.map((r) => (
-            <tr key={`${r.disk}|${r.dir}`}>
+            <Fragment key={`${r.disk}|${r.dir}`}>
+            <tr>
               <td><bdi className="mono">{r.dir || '(korzeń dysku)'}</bdi><div className="muted" style={{ fontSize: 12 }}>{dname(r.disk)}{r.hint && r.role === 'neutral' ? ` · podpowiedź: ${r.hint === 'collect' ? 'zbierz' : 'zachowaj'}` : ''}</div>
                 {r.role === 'collect' && <input aria-label={`Nazwa folderu docelowego dla ${r.dir}`} placeholder="własna nazwa (domyślnie rok-miesiąc)" defaultValue={r.name ?? ''} style={{ marginTop: 4, width: '100%' }} onBlur={(e) => { if ((e.target.value || null) !== (r.name || null)) change(r, r.role, e.target.value || null) }} />}
               </td>
-              <td className="n">{fmt(r.files)}</td><td className="n">{fmt(r.withCopy)}</td><td className="n">{fmt(r.unique)}</td>
+              <td className="n">{fmt(r.files)}<div className="muted" style={{ fontSize: 12 }}>{size(r.bytes)}</div></td>
+              <td className="n">{fmt(r.withCopy)}{r.withCopy > 0 && <div><button style={{ fontSize: 12 }} aria-expanded={open === `${r.disk}|${r.dir}`} aria-label={`Gdzie są kopie plików z ${r.dir || 'korzenia'}`} onClick={() => setOpen(open === `${r.disk}|${r.dir}` ? null : `${r.disk}|${r.dir}`)}>{open === `${r.disk}|${r.dir}` ? 'Ukryj' : 'Gdzie są kopie'}</button></div>}</td>
+              <td className="n">{fmt(r.unique)}</td>
               <td><select aria-label={`Decyzja dla ${r.dir || 'korzenia'}`} value={r.role} onChange={(e) => change(r, e.target.value as PelnyRole, r.name)}>
                 {ROLES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></td>
             </tr>
+            {open === `${r.disk}|${r.dir}` && <tr><td colSpan={5}><CopiesPanel disk={r.disk} dir={r.dir} dname={dname} onErr={onErr} planStamp={view.plan ? `${view.plan.version}${view.stale.plan ? 's' : ''}` : ''} /></td></tr>}
+            </Fragment>
           ))}
         </tbody>
       </table>
@@ -461,7 +527,7 @@ function BackupStage({ view, names, onErr }: { view: PelnyView; names: (id: stri
       {b?.whyNot && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{b.whyNot}</div></div>}
       <div className="sec">
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          {!b?.running && <button className="hook" disabled={!b?.canStart} onClick={async () => { try { setB(await pelnyBackupStart()) } catch (e) { onErr(String(e)) } }}>{b && b.done > 0 && !b.ready ? 'Wznów kopię zapasową' : 'Zacznij kopię zapasową'}</button>}
+          {!b?.running && <button className="hook" title="Kopiuje jedyne egzemplarze na wskazany dysk do folderu „_FIBO_kopia” i sprawdza je SHA-256. Oryginałów nie rusza." disabled={!b?.canStart} onClick={async () => { try { setB(await pelnyBackupStart()) } catch (e) { onErr(String(e)) } }}>{b && b.done > 0 && !b.ready ? 'Wznów kopię zapasową' : 'Zacznij kopię zapasową'}</button>}
           {b?.running && <button onClick={async () => { await pelnyBackupControl(b.paused ? 'resume' : 'pause'); refresh() }}>{b.paused ? 'Wznów' : 'Wstrzymaj'}</button>}
           {b?.running && <button className="danger" onClick={async () => { await pelnyBackupControl('cancel'); refresh() }}>Przerwij</button>}
         </div>
@@ -507,9 +573,10 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
         <b>Co się stanie po starcie:</b> jedyne egzemplarze z folderów zbiorczych zostaną przeniesione do uporządkowanych folderów, a ich oryginały oraz zbędne duplikaty trafią do folderu „_FIBO_do_usuniecia” na swoim dysku. <b>Nic nie jest kasowane</b>, a całość można cofnąć w etapie 7. Zdjęcia z biblioteki FIBO są na razie pomijane.</div></div>
       {x?.whyNot && !x.running && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{x.whyNot}</div></div>}
       <div className="sec">
+        {!x?.running && x?.canStart && !sure && <p className="muted" style={{ margin: '0 0 8px', fontSize: 13 }}>Przycisk „Zacznij wykonanie” jest nieaktywny, dopóki nie zaznaczysz zgody poniżej.</p>}
         {!x?.running && x?.canStart && <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10 }}><input type="checkbox" checked={sure} onChange={(e) => setSure(e.target.checked)} /> Rozumiem: pliki zostaną przeniesione, a oryginały odłożone do kwarantanny (z możliwością cofnięcia).</label>}
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          {!x?.running && <button className="hook" disabled={!x?.canStart || !sure} onClick={() => act(pelnyExecStart)}>{x && x.done + x.skipped > 0 && !x.finished ? 'Wznów wykonanie' : 'Zacznij wykonanie'}</button>}
+          {!x?.running && <button className="hook" title={sure ? 'Przenosi zdjęcia według planu, a duplikaty odkłada do kwarantanny. Nic nie kasuje, można cofnąć.' : 'Najpierw zaznacz zgodę powyżej.'} disabled={!x?.canStart || !sure} onClick={() => act(pelnyExecStart)}>{x && x.done + x.skipped > 0 && !x.finished ? 'Wznów wykonanie' : 'Zacznij wykonanie'}</button>}
           {x?.running && <button onClick={async () => { await pelnyExecControl(x.paused ? 'resume' : 'pause'); refresh() }}>{x.paused ? 'Wznów' : 'Wstrzymaj'}</button>}
           {x?.running && <button className="danger" onClick={async () => { await pelnyExecControl('cancel'); refresh() }}>Przerwij</button>}
         </div>
@@ -545,9 +612,9 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
       <div className="head"><div><h1 className="h1">Weryfikacja i raport</h1><p className="sub">Sprawdzam, że każdy wykonany krok ma żywy egzemplarz o właściwym SHA-256, a oryginały leżą w kwarantannie. Stąd można też cofnąć porządki.</p></div></div>
       <div className="sec">
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button className="hook" disabled={!x || x.running || x.done === 0} onClick={() => act(pelnyVerify)}>Sprawdź wynik (SHA-256)</button>
+          <button className="hook" title="Liczy SHA-256 przeniesionych plików i porównuje z oryginałem. Tylko odczyt." disabled={!x || x.running || x.done === 0} onClick={() => act(pelnyVerify)}>Sprawdź wynik (SHA-256)</button>
           <button onClick={onReport}>Raport tekstowy</button>
-          {!undoAsk && <button disabled={!x || x.running || x.done === 0} onClick={() => setUndoAsk(true)}>Cofnij porządki</button>}
+          {!undoAsk && <button title="Przywraca przeniesione pliki na stare miejsca. Najpierw poprosi o potwierdzenie." disabled={!x || x.running || x.done === 0} onClick={() => setUndoAsk(true)}>Cofnij porządki</button>}
           {undoAsk && <><span className="muted" style={{ fontSize: 13 }}>Oryginały wrócą na dawne miejsca; nowe egzemplarze trafią do kwarantanny cofnięcia (nic nie jest kasowane).</span><button className="danger" onClick={async () => { setUndoAsk(false); await act(() => pelnyUndo(null)) }}>Tak, cofnij wszystko</button><button onClick={() => setUndoAsk(false)}>Nie</button></>}
         </div>
         {x && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>Wykonane kroki: {fmt(x.done)}, pominięte: {fmt(x.skipped)}, cofnięte: {fmt(x.undone)} z {fmt(x.total)}.</p>}

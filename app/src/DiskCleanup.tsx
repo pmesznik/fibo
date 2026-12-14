@@ -561,7 +561,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
         </div>
         <div style={{ display: 'flex', gap: 10, marginTop: 12, flexWrap: 'wrap' }}>
           <button onClick={addFolder}><FolderOpen size={15} /> Dodaj folder…</button>
-          <button className="hook" disabled={picked.length === 0} onClick={() => startScan(picked)}><ScanSearch size={16} /> Szukaj duplikatów ({picked.length})</button>
+          <button className="hook" title="Czyta wybrane dyski i szuka identycznych plików. Tylko odczyt, nic nie jest zmieniane." disabled={picked.length === 0} onClick={() => startScan(picked)}><ScanSearch size={16} /> Szukaj duplikatów ({picked.length})</button>
         </div>
         <p className="muted" style={{ fontSize: 13, margin: '10px 0 0' }}>Katalogi są uznane za identyczne dopiero po porównaniu sum SHA-256 każdego pliku. Pomijamy Kosz, foldery systemowe i dyski spoza komputera i sieci lokalnej.</p></div>
     </>
@@ -646,7 +646,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
           <button className="hook" onClick={rescanChanged}><ScanSearch size={15} /> Przeskanuj tylko zmienione</button>
         </div>
       )}
-      <div className="tools"><button className="tonal" onClick={suggest}><ScanSearch size={15} /> Zaznacz podpowiedzi (kopie oprócz oryginałów, tylko identyczne)</button><button className="text" onClick={() => setSel(new Set())}>Wyczyść zaznaczenie</button></div>
+      <div className="tools"><button className="tonal" title="Tylko zaznacza pola w liście. Nic nie jest przenoszone ani usuwane, dopóki nie zatwierdzisz planu." onClick={suggest}><ScanSearch size={15} /> Zaznacz podpowiedzi (kopie oprócz oryginałów, tylko identyczne)</button><button className="text" onClick={() => setSel(new Set())}>Wyczyść zaznaczenie</button></div>
       {groups.length === 0 && !scanning && !partial && <div className="sec">Nie znaleziono zduplikowanych katalogów na tym dysku.</div>}
       {groups.length === 0 && scanning && <div className="sec muted">Jeszcze żadna grupa nie została potwierdzona. Pojawią się tutaj, gdy tylko skan sprawdzi ich sumy.</div>}
       {groups.map((g) => (
@@ -685,7 +685,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
         </div>
         {selected.length > 0 && <span className="muted" style={{ fontSize: 13 }}>Przenieś {nOf('move')} · Kosz {nOf('trash')} · Usuń trwale {nOf('delete')}. Akcję każdego katalogu zmienisz przy nim.</span>}
         {trashNoBin && <span style={{ color: 'var(--err)', fontSize: 13 }}>Któryś katalog „do Kosza” leży na dysku bez Kosza Windows, więc skasowałoby to pliki od razu. Wybierz dla niego „Przenieś”.</span>}
-        <button className="hook" disabled={selected.length === 0 || trashNoBin || (anyMove && driveList.length === 0)} onClick={goPlan}>Dalej: plan i kontrola</button>
+        <button className="hook" title="Pokazuje plan do sprawdzenia. Na tym kroku nic jeszcze nie jest zmieniane." disabled={selected.length === 0 || trashNoBin || (anyMove && driveList.length === 0)} onClick={goPlan}>Dalej: plan i kontrola</button>
       </div></div>
     </>
   )
@@ -734,7 +734,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
         {anyDelete && <div className="sec" style={{ borderColor: 'var(--err)' }}><h3 style={{ color: 'var(--err)' }}>Potwierdź trwałe usunięcie ({nOf('delete')} {nOf('delete') === 1 ? 'katalog' : 'katalogów'})</h3><p className="muted" style={{ margin: '0 0 8px' }}>Trwale zniknie: <span className="mono">{selected.filter((c) => actOf(c.path) === 'delete').slice(0, 5).map((c) => leafOf(c.path)).join(', ')}{nOf('delete') > 5 ? ` i ${nOf('delete') - 5} kolejnych` : ''}</span>. Przed usunięciem FIBO porówna zawartość każdego z nich z kopią, która zostaje (w każdej grupie zostaje co najmniej jedna). Wpisz słowo <b>USUŃ</b>. Tego nie da się cofnąć.</p><input className="dir" aria-label="Słowo potwierdzające usunięcie" style={{ maxWidth: 240 }} type="text" value={word} onChange={(e) => setWord(e.target.value)} placeholder="USUŃ" /></div>}
         <div className="dock glass"><div className="row" style={{ justifyContent: 'flex-end' }}>
           <button onClick={() => setStep(3)}>← Wstecz</button>
-          <button className="tonal" disabled={dry.busy || hasErr} onClick={runDry}>{dry.busy ? 'Symuluję…' : 'Uruchom tryb próbny'}</button>
+          <button className="tonal" title="Symuluje plan bez zmian na dyskach." disabled={dry.busy || hasErr} onClick={runDry}>{dry.busy ? 'Symuluję…' : 'Uruchom tryb próbny'}</button>
           <button className="hook" disabled={hasErr || needWord || !plan} onClick={start}>{anyDelete ? `Wykonaj plan (w tym trwałe usunięcie: ${nOf('delete')})` : anyMove && !anyTrash ? 'Rozpocznij przenoszenie z weryfikacją' : !anyMove ? 'Przenieś do Kosza' : 'Wykonaj plan'}</button>
         </div></div>
       </>

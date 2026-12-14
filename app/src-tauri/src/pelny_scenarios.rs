@@ -920,3 +920,36 @@ fn proposed_folder_names_can_be_renamed_and_two_folders_merged() {
     assert!(check_plan(&inv, &p, &w.connected()).is_empty());
     let _ = fs::remove_dir_all(&w.base);
 }
+
+/// „Gdzie są kopie”: dla folderu pokazuje inne foldery z kopiami (z liczbą plików), pełne ścieżki w próbce i, gdy jest plan, co pójdzie do kwarantanny.
+#[test]
+fn dir_copies_tell_where_the_copies_are_and_what_the_plan_would_quarantine() {
+    let w = world("dircopies");
+    let inv = w.inventory();
+    // Bez planu: Telefon/DCIM ma 1 plik z kopią (a.jpg w Londyn 2025), 2 jedyne.
+    let c = dir_copies(&inv, None, "C", "Telefon/DCIM", 10, 5);
+    assert_eq!(c.files_with_copy, 1);
+    assert!(!c.plan_known);
+    assert_eq!(c.places.len(), 1);
+    assert_eq!((c.places[0].disk.as_str(), c.places[0].dir.as_str(), c.places[0].files), ("C", "Foto/Londyn 2025", 1));
+    assert_eq!(c.samples.len(), 1);
+    assert_eq!(c.samples[0].name, "a.jpg");
+    assert_eq!(c.samples[0].others, vec![("C".to_string(), "Foto/Londyn 2025/a.jpg".to_string())]);
+    // Z planem: duplikat a.jpg z DCIM pójdzie do kwarantanny, kopia zostaje w Londyn 2025.
+    let plan = build_plan(&inv, &decisions(&w), 1);
+    let c = dir_copies(&inv, Some(&plan), "C", "Telefon/DCIM", 10, 5);
+    assert!(c.plan_known);
+    assert_eq!(c.places[0].quarantine_here, 1);
+    assert_eq!(c.places[0].quarantine_there, 0);
+    // Od strony folderu zostającego: tam nic nie idzie do kwarantanny, a 1 plik z tamtego folderu tak.
+    let c2 = dir_copies(&inv, Some(&plan), "C", "Foto/Londyn 2025", 10, 5);
+    assert_eq!(c2.files_with_copy, 2);
+    let p = c2.places.iter().find(|p| p.dir == "Telefon/DCIM").unwrap();
+    assert_eq!((p.files, p.quarantine_here, p.quarantine_there), (1, 0, 1));
+    let e = c2.places.iter().find(|p| p.disk == "E").unwrap();
+    assert_eq!((e.dir.as_str(), e.files), ("Stare", 1));
+    // Folder bez kopii: pusto.
+    let c3 = dir_copies(&inv, None, "E", "Stare", 10, 5);
+    assert_eq!(c3.files_with_copy, 1);
+    assert_eq!(dir_copies(&inv, None, "C", "Nie/ma", 10, 5), DirCopies { ..Default::default() });
+}

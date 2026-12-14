@@ -470,6 +470,9 @@ export type PelnyDir = {
   disk: string; dir: string; files: number; bytes: number; withCopy: number; unique: number; unchecked: number; cloud: number; hint: string
   role: PelnyRole; name: string | null
 }
+export type PelnyCopyPlace = { disk: string; dir: string; files: number; bytes: number; quarantineHere: number; quarantineThere: number }
+export type PelnyDirCopies = { filesWithCopy: number; places: PelnyCopyPlace[]; samples: { name: string; size: number; others: [string, string][] }[]; planKnown: boolean }
+export const pelnyDirCopies = (disk: string, dir: string) => invoke<PelnyDirCopies>('pelny_dir_copies', { disk, dir })
 export type PelnyStep = { i: number; kind: 'move' | 'dup'; src: PelnyKey; dst: PelnyKey | null; wit: PelnyKey | null; size: number; status: string; why: string }
 export const pelnyState = () => invoke<PelnyView>('pelny_state')
 export const pelnyStage = (stage: number) => invoke<PelnyView>('pelny_stage', { stage })

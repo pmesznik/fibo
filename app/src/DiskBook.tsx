@@ -175,11 +175,11 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
             </div>
             {statsLine(d.stats) && <p className="muted" style={{ fontSize: 12.5, margin: '0 0 8px' }}>{statsLine(d.stats)}</p>}
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className="hook" disabled={!d.online || scanning || !d.nowAt} title={d.online ? undefined : 'Podłącz dysk, żeby go przeskanować'} onClick={() => d.nowAt && start([d.nowAt])}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
-              <button disabled={scanning} onClick={() => setRename({ id: d.id, v: d.name })}>Zmień nazwę</button>
+              <button className="hook" disabled={!d.online || scanning || !d.nowAt} title={d.online ? 'Czyta ten dysk i zapisuje jego spis w księdze. Nie zmienia, nie przenosi i nie usuwa żadnego pliku.' : 'Podłącz dysk, żeby go przeskanować'} onClick={() => d.nowAt && start([d.nowAt])}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
+              <button title="Zmienia tylko nazwę dysku w księdze. Dysk i pliki zostają bez zmian." disabled={scanning} onClick={() => setRename({ id: d.id, v: d.name })}>Zmień nazwę</button>
               {forgetId === d.id
                 ? <><button className="danger" onClick={async () => { try { await bookForget(d.id); setForgetId(null); reload() } catch (x) { say(String(x), 'err') } }}>Tak, zapomnij ten dysk</button><button onClick={() => setForgetId(null)}>Nie</button></>
-                : <button disabled={scanning} onClick={() => setForgetId(d.id)}>Zapomnij</button>}
+                : <button title="Usuwa z księgi spis tego dysku (po potwierdzeniu). Pliki na dysku zostają nietknięte." disabled={scanning} onClick={() => setForgetId(d.id)}>Zapomnij</button>}
             </div>
             {forgetId === d.id && <p className="muted" style={{ fontSize: 12.5, margin: '8px 0 0' }}>Usunie tylko wpisy tego dysku z księgi. Żaden plik na dysku nie zostanie ruszony.</p>}
           </div>
@@ -188,7 +188,7 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
           <div key={c.id} className="sec" style={{ margin: 0, borderStyle: 'dashed' }}>
             <h3 style={{ marginBottom: 4 }}><span>{c.label || c.root}</span><span className="chip sm ok" style={{ marginLeft: 'auto' }}>podłączony {c.root}</span></h3>
             <div className="muted" style={{ fontSize: 13, marginBottom: 8 }}>{c.total ? fmtSize(c.total) : ''} · jeszcze nie ma go w księdze</div>
-            <button className="hook" disabled={scanning} onClick={() => start([c.root])}>Dodaj do księgi i skanuj</button>
+            <button className="hook" title="Czyta ten dysk i dodaje go do księgi. Nie zmienia żadnego pliku." disabled={scanning} onClick={() => start([c.root])}>Dodaj do księgi i skanuj</button>
           </div>
         ))}
       </div>
@@ -196,7 +196,7 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
         <h3 style={{ marginTop: 0 }}>Inny folder albo dysk sieciowy</h3>
         <p className="muted" style={{ margin: '0 0 8px' }}>Wskaż dowolny folder widoczny w Windows (też pCloud, OneDrive, Dropbox, Dysk Google). Pliki „tylko w chmurze” są zapisane w księdze, ale nie są pobierane.</p>
         <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}><input type="checkbox" checked={similar} onChange={(e) => setSimilar(e.target.checked)} /> Licz też odciski podobieństwa zdjęć (wolniej, podpowiada podobne zdjęcia na innych dyskach)</label>
-        <button disabled={scanning} onClick={addFolder}>Wskaż folder i skanuj</button>
+        <button title="Czyta wskazany folder i dodaje go do księgi. Nie zmienia żadnego pliku." disabled={scanning} onClick={addFolder}>Wskaż folder i skanuj</button>
       </div>
       {bar}
       {err && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{err}</div></div>}
@@ -252,9 +252,9 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
       {map && map.files > 0 && (
         <>
           <div className="grid" style={{ display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fill,minmax(240px,1fr))' }}>
-            <div className="sec" style={{ margin: 0, borderColor: 'var(--err)' }}><b style={{ fontSize: 26 }}>{fmt(map.single.groups)}</b><div><b>w jednym egzemplarzu</b></div><div className="muted" style={{ fontSize: 13 }}>{fmtSize(map.single.bytes)}. Gdy ten dysk padnie, tych zdjęć nie ma gdzie odzyskać.</div></div>
-            <div className="sec" style={{ margin: 0, borderColor: 'var(--warn)' }}><b style={{ fontSize: 26 }}>{fmt(map.oneDisk.groups)}</b><div><b>kopie tylko na jednym dysku</b></div><div className="muted" style={{ fontSize: 13 }}>{fmt(map.oneDisk.files)} plików, {fmtSize(map.oneDisk.bytes)} bez nadmiaru. To nie jest kopia zapasowa.</div></div>
-            <div className="sec" style={{ margin: 0, borderColor: 'var(--ok)' }}><b style={{ fontSize: 26 }}>{fmt(map.multi.groups)}</b><div><b>kopie na co najmniej 2 dyskach</b></div><div className="muted" style={{ fontSize: 13 }}>{fmtSize(map.multi.bytes)} bezpieczne przed awarią jednego dysku.</div></div>
+            <div className="sec" style={{ margin: 0, borderColor: 'var(--err)' }}><b style={{ fontSize: 26 }}>{fmt(map.single.groups)}</b><div><b>zdjęć w jednym egzemplarzu</b></div><div className="muted" style={{ fontSize: 13 }}>{fmtSize(map.single.bytes)}. Gdy ten dysk padnie, tych zdjęć nie ma gdzie odzyskać.</div></div>
+            <div className="sec" style={{ margin: 0, borderColor: 'var(--warn)' }}><b style={{ fontSize: 26 }}>{fmt(map.oneDisk.groups)}</b><div><b>zdjęć z kopiami tylko na jednym dysku</b></div><div className="muted" style={{ fontSize: 13 }}>{fmt(map.oneDisk.files)} plików, {fmtSize(map.oneDisk.bytes)} bez nadmiaru. To nie jest kopia zapasowa.</div></div>
+            <div className="sec" style={{ margin: 0, borderColor: 'var(--ok)' }}><b style={{ fontSize: 26 }}>{fmt(map.multi.groups)}</b><div><b>zdjęć z kopiami na co najmniej 2 dyskach</b></div><div className="muted" style={{ fontSize: 13 }}>{fmtSize(map.multi.bytes)} bezpieczne przed awarią jednego dysku.</div></div>
           </div>
           <div className="sec">
             <h3>Na ilu dyskach są zdjęcia</h3>
