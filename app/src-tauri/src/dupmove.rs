@@ -282,7 +282,7 @@ pub async fn move_duplicates(app: tauri::AppHandle, items: Vec<DupDelete>, dest:
             confirm,
             &free_space,
             &cloud_only,
-            &|p| trash::delete(p).map_err(|e| e.to_string()),
+            &crate::release_to_bin,
             log.as_deref(),
             &|d, t| crate::jobs::tick("dupmove", d, t),
         )
