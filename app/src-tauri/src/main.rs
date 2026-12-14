@@ -1883,18 +1883,25 @@ pub(crate) fn unique_target(dir: &Path, name: &str) -> PathBuf {
         .unwrap_or(first)
 }
 
-/// Przenosi plik; między dyskami (rename zawodzi) kopiuje, sprawdza rozmiar i dopiero wtedy usuwa źródło.
+/// Przenosi plik; nigdy niczego nie nadpisuje. Gdy zmiana nazwy nie jest możliwa (inny dysk, plik zajęty), kopiuje z pełną weryfikacją SHA-256
+/// (suma przy czytaniu źródła i jeszcze raz z dysku docelowego), a oryginał kasuje dopiero po zgodności. Sam rozmiar pliku nie wystarcza:
+/// uszkodzona kopia o tym samym rozmiarze (dysk sieciowy, chmura) nie może być powodem do skasowania oryginału.
 fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if dst.exists() {
+        return Err("miejsce docelowe jest zajęte".into());
+    }
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    fs::copy(src, dst).map_err(|e| e.to_string())?;
-    let same = fs::metadata(src).map(|m| m.len()).ok() == fs::metadata(dst).map(|m| m.len()).ok();
-    if !same {
-        let _ = fs::remove_file(dst);
-        return Err("Kopia pliku jest niepełna, źródło zostało nietknięte".into());
+    move_by_copy(src, dst, &|s, d| diskops_core::copy_verified(s, d, &diskops_core::Ctl::default(), |_, _| {}).map(|_| ()))
+}
+
+/// Przeniesienie przez kopię. `copy` musi zwrócić Ok tylko wtedy, gdy kopia w `dst` została sprawdzona sumą SHA-256; przy błędzie `dst` nie zostaje, a źródło jest nietknięte.
+fn move_by_copy(src: &Path, dst: &Path, copy: &dyn Fn(&Path, &Path) -> Result<(), String>) -> Result<(), String> {
+    if let Err(e) = copy(src, dst) {
+        return Err(format!("Kopia nie przeszła weryfikacji, oryginał został nietknięty: {e}"));
     }
-    fs::remove_file(src).map_err(|e| e.to_string())
+    fs::remove_file(src).map_err(|e| format!("Kopia jest sprawdzona, ale nie udało się usunąć oryginału: {e}"))
 }
 
 /// Pliki towarzyszące zdjęciu idą razem z nim: XMP (własny albo cudzy), plik z edycją nieniszczącą (`.fibo.json`) oraz, przy przenoszeniu,
@@ -2817,10 +2824,18 @@ async fn restore_hidden(app: tauri::AppHandle) -> Result<usize, String> {
 /// a od 20 zdjęć trzeba przekazać słowo potwierdzenia. Nigdy nie usuwamy całych folderów.
 #[tauri::command]
 fn trash_photos(state: State<'_, AppState>, ids: Vec<i64>, confirm: Option<String>) -> Result<usize, String> {
-    trash_photos_core(&state, ids, confirm, &|p| trash::delete(p).map_err(|e| e.to_string()))
+    trash_photos_core(&state, ids, confirm, &release_to_bin)
 }
 
 /// Logika usuwania z wymiennym „usuwaczem” (w programie Kosz Windows, w testach zwykłe usunięcie z katalogu tymczasowego).
+/// Kosz Windows na dysku stałym, a na dysku bez Kosza (sieciowy, wymienny, chmura) albo gdy Kosz odmówi, folder `_FIBO_do_usuniecia/pojedyncze` na tym samym dysku:
+/// „Kosz” nigdy nie oznacza cichego, trwałego skasowania.
+pub(crate) fn release_to_bin(p: &str) -> Result<(), String> {
+    let path = Path::new(p);
+    let fixed = diskops::sys::kind(&diskops_core::volume_root(path)) == diskops_core::DriveKind::Fixed;
+    diskops_core::release_file(path, fixed, &|p| trash::delete(p).map_err(|e| e.to_string()))
+}
+
 fn trash_photos_core(state: &AppState, ids: Vec<i64>, confirm: Option<String>, del: &dyn Fn(&str) -> Result<(), String>) -> Result<usize, String> {
     let mut ids = ids;
     ids.sort_unstable();
@@ -2984,6 +2999,30 @@ fn set_favorite(state: State<'_, AppState>, id: i64, favorite: bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_file_never_overwrites_and_keeps_source_when_copy_fails() {
+        let dir = std::env::temp_dir().join("fibo-movefile-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a.jpg"), dir.join("b.jpg"), dir.join("c.jpg"));
+        fs::write(&a, b"original").unwrap();
+        fs::write(&b, b"cudzy").unwrap();
+        // Zajęty cel: nic nie jest nadpisywane, źródło zostaje.
+        assert!(move_file(&a, &b).is_err());
+        assert_eq!(fs::read(&b).unwrap(), b"cudzy");
+        assert!(a.exists());
+        // Kopia, która nie przeszła weryfikacji (np. inna suma): oryginał nietknięty.
+        let bad = |_: &Path, _: &Path| -> Result<(), String> { Err("suma kontrolna kopii się nie zgadza".into()) };
+        let e = move_by_copy(&a, &c, &bad).unwrap_err();
+        assert!(e.contains("nietknięty") && a.exists() && !c.exists());
+        // Kopia zweryfikowana (SHA-256 z dysku): oryginał dopiero teraz znika.
+        let good = |s: &Path, d: &Path| diskops_core::copy_verified(s, d, &diskops_core::Ctl::default(), |_, _| {}).map(|_| ());
+        move_by_copy(&a, &c, &good).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read(&c).unwrap(), b"original");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn export_formats_are_validated_and_encoded() {
