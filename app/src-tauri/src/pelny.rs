@@ -107,8 +107,41 @@ fn load(app: &AppHandle, disks: &[String]) -> Result<(Inventory, Analysis, Strin
     // Tylko dyski podłączone: kopie na odłączonych nie są świadkami i nie są ruszane.
     let use_disks: Vec<String> = disks.iter().filter(|d| conn.contains_key(*d)).cloned().collect();
     let inv = Inventory::new(b.inventory(&use_disks)?);
-    let a = core::analyze(&inv);
+    let mut a = core::analyze(&inv);
+    content_hints(&inv, &conn, &mut a);
     Ok((inv, a, stamp_of(app, disks)?))
+}
+
+/// Folder bez podpowiedzi z nazwy dostaje „collect”, gdy jego zawartość wygląda na zbiorczą (EXIF z próbki do 60 zdjęć na folder, dyski podłączone teraz).
+fn content_hints(inv: &Inventory, mounts: &HashMap<String, PathBuf>, a: &mut Analysis) {
+    let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut by_dir: HashMap<(String, String), Vec<&core::FileRec>> = HashMap::new();
+    for f in inv.files.iter().filter(|f| Inventory::countable(f)) {
+        by_dir.entry((f.disk.clone(), f.key().dir())).or_default().push(f);
+    }
+    let empty: HashSet<(String, String)> = a.dir_stats.iter().filter(|d| d.hint.is_empty()).map(|d| (d.disk.clone(), d.dir.clone())).collect();
+    let mut metas = vec![];
+    let mut dir_of: HashMap<String, (String, String)> = HashMap::new();
+    for (k, mut files) in by_dir.into_iter().filter(|(k, _)| empty.contains(k)) {
+        let Some(m) = mounts.get(&k.0) else { continue };
+        files.sort_by(|x, y| x.rel.cmp(&y.rel));
+        for f in core::sample_even(&files, 60) {
+            let p = core::abs(m, &f.rel);
+            if let Ok(Some(meta)) = std::panic::catch_unwind(|| crate::geo_core::read_meta(&p, now_s)) {
+                dir_of.insert(meta.dir.clone(), k.clone());
+                metas.push(meta);
+            }
+        }
+    }
+    let nearest = |x: f64, y: f64| crate::places::nearest(x, y).map(|p| p.0.to_string());
+    let is_place = |w: &str| crate::places::is_place_word(w);
+    let names = crate::geo_core::Names { nearest: &nearest, is_place: &is_place };
+    let hints = core::content_hints(&metas, &names, &|d| dir_of.get(d).cloned());
+    for d in a.dir_stats.iter_mut().filter(|d| d.hint.is_empty()) {
+        if let Some(h) = hints.get(&(d.disk.clone(), d.dir.clone())) {
+            d.hint = (*h).to_string();
+        }
+    }
 }
 
 /* ===== Widok dla interfejsu ===== */
@@ -381,6 +414,9 @@ pub struct Options {
     pub dedupe: bool,
     pub backup_mode: BackupMode,
     pub backup_disk: Option<String>,
+    /// Brak = bez zmiany (starsze wywołania interfejsu go nie przekazują).
+    #[serde(default)]
+    pub trips: Option<bool>,
 }
 
 #[tauri::command]
@@ -393,6 +429,9 @@ pub async fn pelny_set_options(app: AppHandle, options: Options) -> Result<View,
             w.decisions.target_disk = options.target_disk.filter(|s| !s.is_empty());
             w.decisions.dest_root = core::clean_name(&options.dest_root);
             w.decisions.dedupe = options.dedupe;
+            if let Some(t) = options.trips {
+                w.decisions.trips = t;
+            }
             w.decisions.backup_mode = options.backup_mode;
             w.decisions.backup_disk = options.backup_disk.filter(|s| !s.is_empty());
             w.dec_rev += 1;
@@ -404,11 +443,36 @@ pub async fn pelny_set_options(app: AppHandle, options: Options) -> Result<View,
     .map_err(|e| e.to_string())?
 }
 
+/// Foldery wyjazdów dla zdjęć z folderów „zbierz”: EXIF (GPS i data) czytany z dysków podłączonych teraz, grupowanie jak w Katalogach zdjęć.
+fn trip_folders(inv: &Inventory, dec: &Decisions, mounts: &HashMap<String, PathBuf>) -> HashMap<core::Key, String> {
+    let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut metas = vec![];
+    let mut by_path: HashMap<String, core::Key> = HashMap::new();
+    for f in inv.files.iter().filter(|f| Inventory::countable(f) && dec.role(&f.key()) == Role::Collect) {
+        let Some(m) = mounts.get(&f.disk) else { continue };
+        let p = core::abs(m, &f.rel);
+        if let Ok(Some(meta)) = std::panic::catch_unwind(|| crate::geo_core::read_meta(&p, now_s)) {
+            by_path.insert(meta.path.clone(), f.key());
+            metas.push(meta);
+        }
+    }
+    let nearest = |a: f64, b: f64| crate::places::nearest(a, b).map(|p| p.0.to_string());
+    let is_place = |w: &str| crate::places::is_place_word(w);
+    let names = crate::geo_core::Names { nearest: &nearest, is_place: &is_place };
+    core::layout_map(&metas, &names, &crate::geo_core::Params::default(), &|path| by_path.get(path).cloned())
+}
+
 /// Etap 4: zbuduj plan z aktualnych decyzji i sprawdź go jako całość. Nic nie jest zmieniane na dyskach.
 #[tauri::command]
 pub async fn pelny_build(app: AppHandle) -> Result<View, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let conn: HashSet<String> = connected(&app)?.into_keys().collect();
+        let mounts = connected(&app)?;
+        let conn: HashSet<String> = mounts.keys().cloned().collect();
+        // Foldery wyjazdów liczymy poza blokadą stanu (czytanie EXIF może potrwać).
+        let trips = {
+            let (inv, dec) = with(&app, |w| Ok((w.inv.clone(), w.decisions.clone())))?;
+            if dec.trips { trip_folders(&inv, &dec, &mounts) } else { HashMap::new() }
+        };
         with(&app, |w| {
             if w.analysis.is_none() {
                 return Err("Najpierw wykonaj analizę".into());
@@ -417,7 +481,7 @@ pub async fn pelny_build(app: AppHandle) -> Result<View, String> {
                 return Err("Trwa kopia zapasowa albo wykonanie. Poczekaj na jej koniec albo ją przerwij.".into());
             }
             w.plan_version += 1;
-            let plan = core::build_plan(&w.inv, &w.decisions, w.plan_version);
+            let plan = core::build_plan_with(&w.inv, &w.decisions, w.plan_version, &trips);
             let violations = core::check_plan(&w.inv, &plan, &conn);
             w.plan = Some(Built { plan: Arc::new(plan), dec_rev: w.dec_rev, an_rev: w.an_rev, violations });
             w.dry = None;
