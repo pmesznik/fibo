@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { runQuick } from './pelnyQuick'
+import { ProgressPanel } from './ProgressPanel'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
   pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetFolderName, pelnyProposals, pelnySetSkip, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
@@ -14,6 +15,7 @@ import {
  */
 const fmt = (n: number) => Math.round(n).toLocaleString('pl-PL')
 const size = (n: number) => n >= 1e12 ? `${(n / 1e12).toFixed(2).replace('.', ',')} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e11 ? 0 : 1).replace('.', ',')} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1).replace('.', ',')} MB` : `${Math.max(0, Math.round(n / 1e3))} KB`
+const EMPTY_EV: BookEvent = { phase: 'list', disk: '', diskName: '', item: 0, items: 1, done: 0, total: 0, bytesDone: 0, bytesTotal: 0, current: '' }
 const day = (t: number | null) => (t ? new Date(t * 1000).toLocaleDateString('pl-PL') : 'nigdy')
 
 const STAGES: [number, string, string][] = [[1, '1. Dyski', 'które dyski'], [2, '2. Analiza', 'duplikaty i foldery'], [3, '3. Decyzje', 'Twoje wybory'], [4, '4. Plan', 'próba na sucho'], [5, '5. Kopia', 'zapasowa'], [6, '6. Wykonanie', 'partie, pauza'], [7, '7. Weryfikacja', 'raport, cofnij']]
@@ -26,6 +28,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   const [busy, setBusy] = useState('')
   const [err, setErr] = useState('')
   const [scan, setScan] = useState<BookEvent | null>(null)
+  const [scanPaused, setScanPaused] = useState(false)
   const [rep, setRep] = useState('')
   const [repSaved, setRepSaved] = useState('')
   const [resetAsk, setResetAsk] = useState(false)
@@ -41,10 +44,10 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
     alive.current = true
     pelnyState().then((v) => { if (alive.current) { setView(v); setPick(new Set(v.disks)) } }).catch((e) => setErr(String(e)))
     reloadDisks()
-    bookState().then((s) => { if (alive.current && s?.scanning) setScan(s.event) }).catch(() => {})
+    bookState().then((s) => { if (alive.current && s?.scanning) { setScan(s.event ?? EMPTY_EV); setScanPaused(!!s.paused) } }).catch(() => {})
     const subs = [
       listen<BookEvent>('book-progress', (e) => setScan(e.payload)),
-      listen('book-done', () => { setScan(null); reloadDisks() }),
+      listen('book-done', () => { setScan(null); setScanPaused(false); reloadDisks() }),
     ]
     return () => { alive.current = false; subs.forEach((p) => p.then((f) => f())) }
   }, [reloadDisks])
@@ -56,6 +59,13 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   }
   const apply = (v?: PelnyView) => { if (v) setView(v) }
   const go = async (s: number) => { const v = await run('stage', () => pelnyStage(s)); apply(v) }
+
+  // Pasek pojawia się od razu po kliknięciu, nie dopiero po pierwszym zdarzeniu ze skanera.
+  const startScan = async (root: string, name: string) => {
+    setErr(''); setScanPaused(false); setScan({ ...EMPTY_EV, diskName: name })
+    try { await bookScan([root], false) } catch (e) { setScan(null); setErr(String(e)) }
+  }
+  const scanControl = (cmd: 'pause' | 'resume' | 'cancel') => { bookControl(cmd); if (cmd === 'pause') setScanPaused(true); if (cmd === 'resume') setScanPaused(false) }
 
   const analyze = async () => {
     const v = await run('Analizuję spis dysków…', () => pelnyAnalyze([...pick]))
@@ -137,15 +147,18 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
               {d.cloud > 0 && <span className="chip sm">{fmt(d.cloud)} tylko w chmurze (nie ruszane)</span>}
               {!d.online && <span className="chip sm">nie weźmie udziału</span>}
             </div>
-            <button className="hook" disabled={!d.online || !!scan || !d.nowAt} onClick={async () => { try { await bookScan([d.nowAt as string], false) } catch (e) { setErr(String(e)) } }}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
+            <button className="hook" disabled={!d.online || !!scan || !d.nowAt} onClick={() => startScan(d.nowAt as string, d.name)}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
           </div>
         ))}
       </div>
       {scan && (
-        <div className="sec" role="status" style={{ borderColor: 'var(--accent)' }}>
-          <b>Skan dysku {scan.diskName}</b> <span className="muted">· {scan.phase === 'list' ? `znaleziono ${fmt(scan.done)} plików` : `${fmt(scan.done)} z ${fmt(scan.total)}`}</span>
-          <div style={{ marginTop: 8 }}><button className="danger" onClick={() => bookControl('cancel')}>Przerwij skan</button></div>
-        </div>
+        <ProgressPanel
+          title={`${scan.phase === 'list' ? 'Szukam plików' : scan.phase === 'read' ? 'Czytam zmienione pliki' : scan.phase === 'confirm' ? 'Potwierdzam kopie (SHA-256)' : scan.phase === 'save' ? 'Zapisuję spis' : 'Przygotowuję skan'}${scan.items > 1 ? ` (dysk ${scan.item + 1} z ${scan.items})` : ''}${scan.diskName ? `: ${scan.diskName}` : ''}`}
+          done={scan.done} total={scan.phase === 'list' ? 0 : scan.total} bytesDone={scan.bytesDone} bytesTotal={scan.phase === 'list' ? 0 : scan.bytesTotal}
+          indeterminate={scan.phase === 'list' || (!scan.total && !scan.bytesTotal)} current={scan.current} paused={scanPaused}
+          onPause={() => scanControl('pause')} onResume={() => scanControl('resume')} onCancel={() => scanControl('cancel')} cancelLabel="Przerwij skan"
+          note="Tylko odczyt. Przerwanie, wyłączenie komputera albo odłączenie dysku niczego nie psuje: zapisany spis zostaje, a kolejny skan nie czyta ponownie niezmienionych plików."
+        />
       )}
       {online.length > 0 && pick.size === 0 && <p className="muted">Zaznacz co najmniej jeden podłączony, zeskanowany dysk.</p>}
     </>
@@ -281,6 +294,12 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   return (
     <div className="dc" style={{ paddingBottom: 90 }}>
       {stepper}
+      {busy.endsWith('…') && !scan && (
+        <ProgressPanel key={busy} title={quickStep ? `${busy} ${quickStep}` : busy} indeterminate
+          onCancel={busy.startsWith('Próba') ? () => pelnyCancel() : undefined} cancelLabel="Przerwij próbę"
+          note="To etap tylko do odczytu: nic nie jest zmieniane na dyskach. Jeśli zamkniesz program albo wyłączysz komputer, nic się nie stanie, a wyniki tego kroku po prostu policzysz ponownie."
+        />
+      )}
       {body}
       {err && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{err}</div></div>}
       {rep && (
@@ -433,7 +452,6 @@ function BackupStage({ view, names, onErr }: { view: PelnyView; names: (id: stri
   useEffect(() => { if (!b?.running) return; const t = setInterval(refresh, 1000); return () => clearInterval(t) }, [b?.running, refresh])
   const p = view.plan
   const pr = b?.progress
-  const pct = pr && pr.bytesTotal ? Math.min(100, Math.round((pr.bytesDone * 100) / pr.bytesTotal)) : pr && pr.filesTotal ? Math.round((pr.filesDone * 100) / pr.filesTotal) : 0
   const out = b?.outcome
   return (
     <>
@@ -448,11 +466,12 @@ function BackupStage({ view, names, onErr }: { view: PelnyView; names: (id: stri
           {b?.running && <button className="danger" onClick={async () => { await pelnyBackupControl('cancel'); refresh() }}>Przerwij</button>}
         </div>
         {b?.running && pr && (
-          <div role="status" style={{ marginTop: 10 }}>
-            <b>{pr.phase === 'verify' ? 'Sprawdzam kopie jeszcze raz (SHA-256)' : pr.phase === 'preflight' ? 'Sprawdzam dyski i miejsce' : 'Kopiuję'}</b> <span className="muted">· {fmt(pr.filesDone)} z {fmt(pr.filesTotal)} plików · {size(pr.bytesDone)} z {size(pr.bytesTotal)}</span>
-            <div className="comet-track" style={{ height: 8, margin: '8px 0' }}><div className={`comet${b.paused ? ' pd-halted' : ''}`} style={{ width: `${pct}%` }} /></div>
-            {pr.current && <p className="muted mono scan-path" style={{ fontSize: 12, margin: 0 }}><bdi>{pr.current}</bdi></p>}
-          </div>
+          <ProgressPanel
+            title={pr.phase === 'verify' ? 'Sprawdzam kopie jeszcze raz (SHA-256)' : pr.phase === 'preflight' ? 'Sprawdzam dyski i miejsce' : 'Kopiuję'}
+            done={pr.filesDone} total={pr.filesTotal} bytesDone={pr.bytesDone} bytesTotal={pr.bytesTotal} current={pr.current}
+            paused={b.paused} indeterminate={pr.phase === 'preflight'}
+            note="Przerwanie, wyłączenie komputera albo zanik prądu niczego nie psuje: to, co skopiowano i sprawdzono, zostaje, a „Wznów” dokończy od miejsca przerwania. Oryginały nie są ruszane."
+          />
         )}
       </div>
       {!b?.running && out?.kind === 'Halted' && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div><b>Wstrzymano (nic nie zostało ruszone):</b> {out.value}</div></div>}
@@ -479,7 +498,6 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
   useEffect(() => { alive.current = true; refresh(); return () => { alive.current = false } }, [refresh, view.plan?.version])
   useEffect(() => { if (!x?.running) return; const t = setInterval(refresh, 1000); return () => clearInterval(t) }, [x?.running, refresh])
   const pr = x?.progress
-  const pct = pr && pr.total ? Math.round((pr.done * 100) / pr.total) : 0
   const act = async (f: () => Promise<PelnyExec>) => { try { const r = await f(); setX(r) } catch (e) { onErr(String(e)) } }
   const out = x?.outcome
   if (stage === 6) return (
@@ -496,11 +514,11 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
           {x?.running && <button className="danger" onClick={async () => { await pelnyExecControl('cancel'); refresh() }}>Przerwij</button>}
         </div>
         {x?.running && pr && (
-          <div role="status" style={{ marginTop: 10 }}>
-            <b>{x.paused ? 'Wstrzymano (dokończy bieżący krok)' : 'Wykonuję'}</b> <span className="muted">· krok {fmt(pr.done)} z {fmt(pr.total)} · partia {pr.batch + 1}</span>
-            <div className="comet-track" style={{ height: 8, margin: '8px 0' }}><div className={`comet${x.paused ? ' pd-halted' : ''}`} style={{ width: `${pct}%` }} /></div>
-            {pr.current && <p className="muted mono scan-path" style={{ fontSize: 12, margin: 0 }}><bdi>{pr.current}</bdi></p>}
-          </div>
+          <ProgressPanel
+            title={`${x.paused ? 'Wstrzymano (dokończy bieżący krok)' : 'Wykonuję'} · partia ${pr.batch + 1}`}
+            done={pr.done} total={pr.total} current={pr.current} paused={x.paused}
+            note="Każdy krok jest zapisywany w dzienniku przed i po wykonaniu. Po zaniku prądu albo zamknięciu programu „Wznów wykonanie” uzgodni dziennik ze stanem dysku i dokończy bez utraty plików."
+          />
         )}
       </div>
       {x?.decision && !x.running && (

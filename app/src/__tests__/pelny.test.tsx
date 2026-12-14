@@ -53,6 +53,22 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({ open: async () => null }))
 afterEach(() => { cleanup(); invoked.length = 0; view = { ...baseView }; backup = { ...baseBackup }; exec = { ...baseExec } })
 
 describe('Pełny porządek (etapy 1-4)', () => {
+  it('etap 1: po kliknięciu „Skanuj” pasek postępu pojawia się od razu, z Wstrzymaj i Przerwij', async () => {
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    await screen.findByText('Zdjęcia 2019')
+    const btn = screen.getAllByRole('button').find((b) => /^(Skanuj|Skanuj ponownie)$/.test(b.textContent ?? '') && !(b as HTMLButtonElement).disabled) as HTMLButtonElement
+    fireEvent.click(btn)
+    await screen.findByLabelText('Program pracuje')
+    expect(invoked.some((i) => i.cmd === 'book_scan')).toBe(true)
+    fireEvent.click(screen.getByText('Wstrzymaj'))
+    expect(invoked.filter((i) => i.cmd === 'book_control').pop()?.args).toEqual({ cmd: 'pause' })
+    await screen.findByLabelText('Wstrzymano')
+    fireEvent.click(screen.getByText('Wznów'))
+    fireEvent.click(screen.getByText('Przerwij skan'))
+    expect(invoked.filter((i) => i.cmd === 'book_control').pop()?.args).toEqual({ cmd: 'cancel' })
+  })
+
   it('etap 1: odłączony dysk nie bierze udziału, analiza dostaje tylko zaznaczone dyski', async () => {
     const { PelnyPorzadek } = await import('../PelnyPorzadek')
     render(<PelnyPorzadek say={() => {}} />)
@@ -132,7 +148,7 @@ describe('Pełny porządek (etapy 1-4)', () => {
     fireEvent.click(screen.getByLabelText(/Rozumiem: pliki zostaną przeniesione/))
     expect(start.disabled).toBe(false)
     fireEvent.click(start)
-    await screen.findByText(/krok 3 z 10/)
+    await screen.findByText(/3 z 10 plików/)
     cleanup()
     exec = { ...baseExec, decision: { step: 2, what: 'kolizja', detail: 'Miejsce „Porzadek/a.jpg” jest już zajęte.' }, outcome: { kind: 'Decision', value: { step: 2, what: 'kolizja', detail: 'x' } } }
     render(<PelnyPorzadek say={() => {}} />)
