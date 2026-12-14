@@ -201,6 +201,9 @@ export default function App() {
   const placeOf = useCallback((p: Photo) => (p.iptc_city || p.iptc_country ? [p.iptc_city, p.iptc_country].filter(Boolean).join(', ') : p.place ? `${p.place}${p.country ? `, ${regionNames?.of(p.country) ?? p.country}` : ''}` : ''), [regionNames])
   const [minStars, setMinStars] = useState(0)
   // Stosy: para RAW + JPEG i seria zdjęć pokazują się jako jedno zdjęcie (wyłączone domyślnie; nic się nie zmienia na dysku).
+  // Funkcje próbne: kreator „Pełny porządek” jest domyślnie ukryty, do czasu testu na prawdziwych dyskach można go włączyć w Ustawieniach.
+  const [pelnyOn, setPelnyOnState] = useState(() => { try { return localStorage.getItem('pelny-on') === '1' } catch { return false } })
+  const setPelnyOn = (v: boolean) => { setPelnyOnState(v); try { localStorage.setItem('pelny-on', v ? '1' : '0') } catch { /* brak pamięci */ } if (!v && mode === 'pelny') setMode('library') }
   const [stacksOn, setStacksOnState] = useState(() => { try { return localStorage.getItem('stacks-on') === '1' } catch { return false } })
   const setStacksOn = (v: boolean) => { setStacksOnState(v); setOpenStacks(new Set()); try { localStorage.setItem('stacks-on', v ? '1' : '0') } catch { /* brak pamięci */ } }
   const [openStacks, setOpenStacks] = useState<Set<number>>(() => new Set())
@@ -1283,7 +1286,7 @@ export default function App() {
       </button>
 
       <nav id="tabs" className="glass" aria-label="Widoki">
-        {TABS.filter((t) => t.id !== 'pelny' || SHOW_PELNY).map((t) => (
+        {TABS.filter((t) => t.id !== 'pelny' || SHOW_PELNY || pelnyOn).map((t) => (
           <button key={t.id} className={`${(person && !person.memory ? 'people' : mode) === t.id ? 'active' : ''}${(t.id === 'disk' && diskBusy) || (t.id === 'book' && bookBusy) || (t.id === 'pelny' && pelnyBusy) ? ' working' : ''}`} title={t.id === 'disk' && diskBusy ? 'Porządki: trwa operacja' : t.id === 'book' && bookBusy ? 'Księga dysków: trwa skan' : undefined} aria-current={(person && !person.memory ? 'people' : mode) === t.id ? 'page' : undefined}
             // Przełączenie jako przejście: okno od razu reaguje na kliknięcie, a cięższy widok rysuje się bez blokowania.
             onClick={() => startTransition(() => { setMode(t.id); if (t.id === 'albums') setFolder(null); if (t.id === 'albums' || t.id === 'library') { setAlbumId(null); setPerson(null) } })}>
@@ -1538,6 +1541,12 @@ export default function App() {
               {hiddenN > 0 && (
                 <button className="wide" onClick={unhideAll}><Eye size={17} /> Przywróć ukryte zdjęcia ({hiddenN})</button>
               )}
+            </Sec>
+            <Sec id="trial" icon={<Copy size={17} />} title="Funkcje próbne"
+              hint={pelnyOn ? 'Pełny porządek włączony' : 'Pełny porządek wyłączony'}>
+              <div className="chips">
+                <Chip on={pelnyOn} onClick={() => setPelnyOn(!pelnyOn)} label="Pokazuje zakładkę Pełny porządek: kreator łączący skan dysków, duplikaty, wyjazdy i wydarzenia. Niczego nie zmienia, dopóki sam nie zatwierdzisz wykonania.">{pelnyOn ? 'Pełny porządek: włączony' : 'Pełny porządek: wyłączony'}</Chip>
+              </div>
             </Sec>
             <Sec id="look" icon={<Ruler size={17} />} title="Wygląd" defaultOpen
               hint={`${theme === 'auto' ? 'Motyw systemu' : theme === 'light' ? 'Jasny motyw' : 'Ciemny motyw'} · ${original ? 'oryginalne proporcje' : 'równe kafelki'}`}>
