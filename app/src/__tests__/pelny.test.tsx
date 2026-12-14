@@ -24,6 +24,7 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'book_state': return { scanning: false, paused: false, event: null, done: null, note: null }
       case 'pelny_analyze': view = { ...view, stage: 2, disks: args.disks, analysis }; return view
       case 'pelny_set_options': view = { ...view, decisions: { ...view.decisions, ...args.options }, stale: { ...view.stale, plan: !!view.plan } }; return view
+      case 'pelny_set_skip': view = { ...view, decisions: { ...view.decisions, skip: args.skip ? args.files.map((f: string[]) => f.join('|')) : [] } }; return view
       case 'pelny_stage': view = { ...view, stage: args.stage }; return view
       case 'pelny_dirs': return { total: 1, rows: [{ ...dir, role: view.decisions.dirs['ser:AAAA|Telefon/DCIM']?.role ?? 'neutral' }] }
       case 'pelny_set_dirs': view = { ...view, decisions: { ...view.decisions, dirs: { 'ser:AAAA|Telefon/DCIM': { role: args.changes[0].role, name: null } } }, stale: { ...view.stale, plan: !!view.plan } }; return view
@@ -181,5 +182,17 @@ describe('Pełny porządek (etapy 1-4)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Usuń zaznaczone do Kosza' }))
     await screen.findByText(/Usunięto puste foldery: 1/)
     expect(invoked.find((i) => i.cmd === 'pelny_empty_clean')?.args).toEqual({ dirs: [['ser:AAAA', 'Telefon/DCIM/2019']] })
+  })
+
+  it('etap 4: odznaczenie kroku zapisuje pominięcie, przebudowuje plan i pokazuje listę pominiętych z możliwością przywrócenia', async () => {
+    view = { ...baseView, stage: 4, disks: ['ser:AAAA'], analysis, plan: { version: 1, moves: 40, dups: 55, notes: [], backupFiles: 40, backupBytes: 1e9, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    fireEvent.click(await screen.findByLabelText('Wykonaj krok dla Telefon/DCIM/a.jpg'))
+    await waitFor(() => expect(invoked.find((i) => i.cmd === 'pelny_set_skip')?.args).toEqual({ files: [['ser:AAAA', 'Telefon/DCIM/a.jpg']], skip: true }))
+    await waitFor(() => expect(invoked.some((i) => i.cmd === 'pelny_build')).toBe(true))
+    await screen.findByText(/Pominięte przez Ciebie \(1\)/)
+    fireEvent.click(screen.getByRole('button', { name: 'Przywróć do planu' }))
+    await waitFor(() => expect(invoked.filter((i) => i.cmd === 'pelny_set_skip').pop()?.args.skip).toBe(false))
   })
 })

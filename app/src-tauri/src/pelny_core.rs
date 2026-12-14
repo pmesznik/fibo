@@ -260,11 +260,14 @@ pub struct Decisions {
     /// Zdjęcia zbierane do uporządkowanych trafiają do folderów wyjazdów (miejsce z GPS + data), a nie do folderów miesięcy.
     #[serde(default)]
     pub trips: bool,
+    /// Pliki, których krok planu użytkownik odznaczył („dysk|ścieżka”): zostają dokładnie tam, gdzie są (nie są przenoszone ani odkładane do kwarantanny).
+    #[serde(default)]
+    pub skip: std::collections::BTreeSet<String>,
 }
 
 impl Default for Decisions {
     fn default() -> Self {
-        Decisions { dirs: BTreeMap::new(), target_disk: None, dest_root: "Porzadek".into(), dedupe: true, backup_mode: BackupMode::Full, backup_disk: None, trips: false }
+        Decisions { dirs: BTreeMap::new(), target_disk: None, dest_root: "Porzadek".into(), dedupe: true, backup_mode: BackupMode::Full, backup_disk: None, trips: false, skip: Default::default() }
     }
 }
 
@@ -273,6 +276,9 @@ pub fn dir_key(disk: &str, dir: &str) -> String {
 }
 
 impl Decisions {
+    pub fn skipped(&self, k: &Key) -> bool {
+        self.skip.contains(&format!("{}|{}", k.disk, k.rel))
+    }
     pub fn role(&self, k: &Key) -> Role {
         self.dirs.get(&dir_key(&k.disk, &k.dir())).map(|d| d.role).unwrap_or_default()
     }
@@ -622,7 +628,7 @@ pub fn build_plan_with(inv: &Inventory, dec: &Decisions, version: u32, trips: &H
         let keep = g[0];
         let kk = keep.key();
         let mut final_key = kk.clone();
-        if dec.role(&kk) == Role::Collect {
+        if dec.role(&kk) == Role::Collect && !dec.skipped(&kk) {
             let disk = dec.target_disk.clone().unwrap_or_else(|| kk.disk.clone());
             let folder = dec.name_of(&kk).map(clean_name).or_else(|| if dec.trips { trips.get(&kk).cloned() } else { None }).unwrap_or_else(|| if dec.trips { year_of(keep.mtime) } else { month_of(keep.mtime) });
             let root = dec.dest_root.trim_matches('/');
@@ -642,6 +648,9 @@ pub fn build_plan_with(inv: &Inventory, dec: &Decisions, version: u32, trips: &H
             final_key = dst.clone();
             moves.push(Step { i: 0, kind: StepKind::Move, src: kk.clone(), dst: Some(dst.clone()), wit: None, pre: pre_of(keep), rider_of: None });
             for (rk, ok) in riders.iter().filter(|(_, o)| **o == kk).collect::<std::collections::BTreeMap<_, _>>() {
+                if dec.skipped(rk) {
+                    continue;
+                }
                 let Some(rf) = by_key.get(rk) else { continue };
                 let Some(mut rd) = rider_dst(rk, ok, &dst) else { continue };
                 let base_rd = rd.clone();
@@ -660,6 +669,9 @@ pub fn build_plan_with(inv: &Inventory, dec: &Decisions, version: u32, trips: &H
         for o in g.iter().skip(1) {
             if dec.role(&o.key()) == Role::Exclude {
                 excluded_skipped += 1;
+                continue;
+            }
+            if dec.skipped(&o.key()) {
                 continue;
             }
             dups.push(Step { i: 0, kind: StepKind::Dup, src: o.key(), dst: None, wit: Some(final_key.clone()), pre: pre_of(o), rider_of: None });

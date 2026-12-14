@@ -1147,3 +1147,28 @@ pub async fn pelny_empty_clean(app: AppHandle, dirs: Vec<(String, String)>) -> R
     .await
     .map_err(|e| e.to_string())?
 }
+
+/// Odznacz (albo przywróć) pojedyncze kroki planu: odznaczony plik zostaje dokładnie tam, gdzie jest. Plan i próba na sucho stają się nieaktualne.
+#[tauri::command]
+pub async fn pelny_set_skip(app: AppHandle, files: Vec<(String, String)>, skip: bool) -> Result<View, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        with(&app, |w| {
+            if BUSY.load(Ordering::SeqCst) || backup_running() || exec_running() {
+                return Err("Trwa próba na sucho, kopia zapasowa albo wykonanie. Poczekaj na jej koniec albo ją przerwij.".into());
+            }
+            for (disk, rel) in files {
+                let key = format!("{disk}|{rel}");
+                if skip {
+                    w.decisions.skip.insert(key);
+                } else {
+                    w.decisions.skip.remove(&key);
+                }
+            }
+            w.dec_rev += 1;
+            save(&app, w);
+            Ok(view(&app, w))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
