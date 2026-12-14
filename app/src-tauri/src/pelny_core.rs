@@ -263,11 +263,14 @@ pub struct Decisions {
     /// Pliki, których krok planu użytkownik odznaczył („dysk|ścieżka”): zostają dokładnie tam, gdzie są (nie są przenoszone ani odkładane do kwarantanny).
     #[serde(default)]
     pub skip: std::collections::BTreeSet<String>,
+    /// Własne nazwy proponowanych folderów (wyjazdów, wydarzeń, lat): klucz to nazwa zaproponowana przez program. Dwa foldery o tej samej własnej nazwie są SCALONE w jeden.
+    #[serde(default)]
+    pub folder_names: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Decisions {
     fn default() -> Self {
-        Decisions { dirs: BTreeMap::new(), target_disk: None, dest_root: "Porzadek".into(), dedupe: true, backup_mode: BackupMode::Full, backup_disk: None, trips: false, skip: Default::default() }
+        Decisions { dirs: BTreeMap::new(), target_disk: None, dest_root: "Porzadek".into(), dedupe: true, backup_mode: BackupMode::Full, backup_disk: None, trips: false, skip: Default::default(), folder_names: Default::default() }
     }
 }
 
@@ -630,7 +633,7 @@ pub fn build_plan_with(inv: &Inventory, dec: &Decisions, version: u32, trips: &H
         let mut final_key = kk.clone();
         if dec.role(&kk) == Role::Collect && !dec.skipped(&kk) {
             let disk = dec.target_disk.clone().unwrap_or_else(|| kk.disk.clone());
-            let folder = dec.name_of(&kk).map(clean_name).or_else(|| if dec.trips { trips.get(&kk).cloned() } else { None }).unwrap_or_else(|| if dec.trips { year_of(keep.mtime) } else { month_of(keep.mtime) });
+            let folder = dec.name_of(&kk).map(clean_name).or_else(|| if dec.trips { trips.get(&kk).map(|auto| dec.folder_names.get(auto).filter(|n| !n.trim().is_empty()).map(|n| clean_name(n)).unwrap_or_else(|| auto.clone())) } else { None }).unwrap_or_else(|| if dec.trips { year_of(keep.mtime) } else { month_of(keep.mtime) });
             let root = dec.dest_root.trim_matches('/');
             let base = if root.is_empty() { folder } else { format!("{}/{}", clean_name(root), folder) };
             let orig = kk.name().to_string();

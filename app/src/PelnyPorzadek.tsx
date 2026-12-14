@@ -3,8 +3,8 @@ import { listen } from '@tauri-apps/api/event'
 import { runQuick } from './pelnyQuick'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
-  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetSkip, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
-  type BookDisk, type BookEvent, type PelnyBackup, type PelnyEmptyRow, type PelnySweep, type PelnyExec, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
+  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetFolderName, pelnyProposals, pelnySetSkip, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
+  type BookDisk, type BookEvent, type PelnyBackup, type PelnyEmptyRow, type PelnyProposal, type PelnySweep, type PelnyExec, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
 } from './api'
 
 /**
@@ -252,6 +252,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
           <p style={{ margin: '8px 0 0' }}><b>{dry.canRun ? 'Plan przeszedł próbę. Po dodaniu wykonania będzie można go uruchomić.' : 'Plan nie przeszedł próby: popraw decyzje i zbuduj go ponownie.'}</b></p>
         </div>
       )}
+      {p && view.decisions.trips && <Proposals view={view} busy={!!busy} onName={async (auto, name) => { const v = await run('Aktualizuję plan…', async () => { await pelnySetFolderName(auto, name); return pelnyBuild() }); apply(v) }} />}
       {p && <StepList view={view} names={names} onSkip={async (files, skip) => { const v = await run('Aktualizuję plan…', async () => { await pelnySetSkip(files, skip); return pelnyBuild() }); apply(v) }} />}
       {p && (view.decisions.skip?.length ?? 0) > 0 && (
         <div className="sec">
@@ -361,6 +362,32 @@ function DirTable({ view, disks, onView, onErr, onlyCopiesDefault }: { view: Pel
       </table>
       {rows.length < total && <button style={{ marginTop: 8 }} onClick={() => load(rows.length)}>Pokaż więcej</button>}
     </>
+  )
+}
+
+function Proposals({ view, busy, onName }: { view: PelnyView; busy: boolean; onName: (auto: string, name: string | null) => void }) {
+  const [rows, setRows] = useState<PelnyProposal[] | null>(null)
+  const ver = view.plan?.version
+  useEffect(() => { let on = true; pelnyProposals().then((r) => { if (on) setRows(r) }).catch(() => { if (on) setRows([]) }); return () => { on = false } }, [ver])
+  if (!rows || rows.length === 0) return null
+  return (
+    <div className="sec">
+      <h3>Proponowane foldery ({rows.length})</h3>
+      <p className="muted" style={{ fontSize: 13, margin: '0 0 6px' }}>Wyjazdy (miejsce z GPS i data), wydarzenia (dzień z wieloma zdjęciami) i lata. Możesz zmienić nazwę. Ta sama nazwa dla dwóch folderów scala je w jeden. Pusta nazwa wraca do propozycji. Zmiana tylko przebudowuje plan, nic nie rusza plików.</p>
+      <table><thead><tr><th>Propozycja</th><th className="n">Zdjęcia</th><th>Przykłady</th><th style={{ width: 280 }}>Nazwa folderu</th></tr></thead>
+        <tbody>
+          {rows.slice(0, 200).map((r) => (
+            <tr key={r.auto}>
+              <td><bdi>{r.auto}</bdi>{r.year && <span className="chip sm" style={{ marginLeft: 6 }}>rok</span>}</td>
+              <td className="n">{r.files}</td>
+              <td className="muted" style={{ fontSize: 12 }}><bdi>{r.sample.join(', ')}</bdi></td>
+              <td><input aria-label={`Nazwa folderu dla ${r.auto}`} defaultValue={r.name} key={`${r.auto}|${r.name}`} disabled={busy} onBlur={(e) => { const v = e.target.value.trim(); if (v !== r.name) onName(r.auto, v === '' || v === r.auto ? null : v) }} style={{ width: '100%' }} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length > 200 && <p className="muted" style={{ fontSize: 13 }}>Pokazano 200 pierwszych z {rows.length}.</p>}
+    </div>
   )
 }
 
