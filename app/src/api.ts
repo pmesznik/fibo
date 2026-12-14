@@ -447,7 +447,7 @@ export type PelnyAnalysis = {
 }
 export type PelnyDecisions = {
   dirs: Record<string, { role: PelnyRole; name: string | null }>
-  targetDisk: string | null; destRoot: string; dedupe: boolean; backupMode: 'full' | 'index'; backupDisk: string | null
+  targetDisk: string | null; destRoot: string; dedupe: boolean; backupMode: 'full' | 'index'; backupDisk: string | null; trips?: boolean
 }
 export type PelnyViolation = { code: string; message: string; step: number | null }
 export type PelnyPlan = {
@@ -474,7 +474,7 @@ export const pelnyDirs = (o: { query?: string; disk?: string; onlyCopies?: boole
   invoke<{ total: number; rows: PelnyDir[] }>('pelny_dirs', o)
 export const pelnySetDirs = (changes: { disk: string; dir: string; role: PelnyRole; name: string | null }[]) => invoke<PelnyView>('pelny_set_dirs', { changes })
 export const pelnyApplyHints = () => invoke<PelnyView>('pelny_apply_hints')
-export const pelnySetOptions = (options: { targetDisk: string | null; destRoot: string; dedupe: boolean; backupMode: 'full' | 'index'; backupDisk: string | null }) =>
+export const pelnySetOptions = (options: { targetDisk: string | null; destRoot: string; dedupe: boolean; backupMode: 'full' | 'index'; backupDisk: string | null; trips?: boolean }) =>
   invoke<PelnyView>('pelny_set_options', { options })
 export const pelnyBuild = () => invoke<PelnyView>('pelny_build')
 export const pelnySteps = (kind: string | null, offset = 0, limit = 50) => invoke<[number, PelnyStep[]]>('pelny_steps', { kind, offset, limit })

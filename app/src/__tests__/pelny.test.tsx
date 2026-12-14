@@ -23,6 +23,7 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'book_disks': return disks
       case 'book_state': return { scanning: false, paused: false, event: null, done: null, note: null }
       case 'pelny_analyze': view = { ...view, stage: 2, disks: args.disks, analysis }; return view
+      case 'pelny_set_options': view = { ...view, decisions: { ...view.decisions, ...args.options }, stale: { ...view.stale, plan: !!view.plan } }; return view
       case 'pelny_stage': view = { ...view, stage: args.stage }; return view
       case 'pelny_dirs': return { total: 1, rows: [{ ...dir, role: view.decisions.dirs['ser:AAAA|Telefon/DCIM']?.role ?? 'neutral' }] }
       case 'pelny_set_dirs': view = { ...view, decisions: { ...view.decisions, dirs: { 'ser:AAAA|Telefon/DCIM': { role: args.changes[0].role, name: null } } }, stale: { ...view.stale, plan: !!view.plan } }; return view
@@ -148,5 +149,16 @@ describe('Pełny porządek (etapy 1-4)', () => {
     expect(invoked.some((i) => i.cmd === 'pelny_undo')).toBe(false)
     fireEvent.click(screen.getByRole('button', { name: 'Tak, cofnij wszystko' }))
     await screen.findByText(/Cofnięto 10 kroków/)
+  })
+
+  it('etap 3: opcja folderów wyjazdów jest wyłączona domyślnie i wysyła trips do silnika', async () => {
+    view = { ...baseView, stage: 3, disks: ['ser:AAAA', 'ser:BBBB'], analysis }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    const box = (await screen.findByLabelText('Foldery wyjazdów')) as HTMLInputElement
+    expect(box.checked).toBe(false)
+    fireEvent.click(box)
+    await waitFor(() => expect(invoked.find((i) => i.cmd === 'pelny_set_options')?.args.options.trips).toBe(true))
+    await waitFor(() => expect((screen.getByLabelText('Foldery wyjazdów') as HTMLInputElement).checked).toBe(true))
   })
 })

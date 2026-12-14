@@ -257,11 +257,14 @@ pub struct Decisions {
     pub dedupe: bool,
     pub backup_mode: BackupMode,
     pub backup_disk: Option<String>,
+    /// Zdjęcia zbierane do uporządkowanych trafiają do folderów wyjazdów (miejsce z GPS + data), a nie do folderów miesięcy.
+    #[serde(default)]
+    pub trips: bool,
 }
 
 impl Default for Decisions {
     fn default() -> Self {
-        Decisions { dirs: BTreeMap::new(), target_disk: None, dest_root: "Porzadek".into(), dedupe: true, backup_mode: BackupMode::Full, backup_disk: None }
+        Decisions { dirs: BTreeMap::new(), target_disk: None, dest_root: "Porzadek".into(), dedupe: true, backup_mode: BackupMode::Full, backup_disk: None, trips: false }
     }
 }
 
@@ -477,6 +480,37 @@ pub fn riders_of(inv: &Inventory) -> HashMap<Key, Key> {
 }
 
 pub fn build_plan(inv: &Inventory, dec: &Decisions, version: u32) -> Plan {
+    build_plan_with(inv, dec, version, &HashMap::new())
+}
+
+/// Folder wyjazdu: data pierwszego dnia (i ostatniego, gdy inny) oraz miejsce, o ile znane.
+pub fn trip_folder(first: &str, last: &str, place: Option<&str>) -> String {
+    let when = if first == last || last.is_empty() { first.to_string() } else { format!("{first} - {last}") };
+    clean_name(&match place.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("{when} {p}"),
+        None => when,
+    })
+}
+
+/// Zdjęcia z `metas` pogrupowane w wyjazdy (miejsce + data, ten sam algorytm co w Katalogach zdjęć) → folder docelowy każdego zdjęcia.
+/// Zdjęcia spoza grup (za mało zdjęć, bez GPS i bez sąsiada w czasie) nie dostają wpisu i zostaną w folderze miesiąca.
+pub fn trip_map(metas: &[crate::geo_core::Meta], names: &crate::geo_core::Names, params: &crate::geo_core::Params, to_key: &dyn Fn(&str) -> Option<Key>) -> HashMap<Key, String> {
+    let pool: Vec<usize> = (0..metas.len()).collect();
+    let (groups, _) = crate::geo_core::group(metas, &pool, params, names, 1);
+    let mut out = HashMap::new();
+    for g in &groups {
+        let folder = trip_folder(&g.first, &g.last, g.place.as_deref());
+        for &i in &g.files {
+            if let Some(k) = to_key(&metas[i].path) {
+                out.insert(k, folder.clone());
+            }
+        }
+    }
+    out
+}
+
+/// To samo co `build_plan`, ale z folderami wyjazdów (jeśli `dec.trips`): pierwszeństwo ma nazwa wpisana przez użytkownika, potem wyjazd, na końcu miesiąc.
+pub fn build_plan_with(inv: &Inventory, dec: &Decisions, version: u32, trips: &HashMap<Key, String>) -> Plan {
     let groups = inv.groups();
     let all: HashSet<(String, String)> = inv.files.iter().map(|f| (f.disk.clone(), ci(&f.rel))).collect();
     let mut taken: HashSet<(String, String)> = all;
@@ -519,7 +553,7 @@ pub fn build_plan(inv: &Inventory, dec: &Decisions, version: u32) -> Plan {
         let mut final_key = kk.clone();
         if dec.role(&kk) == Role::Collect {
             let disk = dec.target_disk.clone().unwrap_or_else(|| kk.disk.clone());
-            let folder = dec.name_of(&kk).map(clean_name).unwrap_or_else(|| month_of(keep.mtime));
+            let folder = dec.name_of(&kk).map(clean_name).or_else(|| if dec.trips { trips.get(&kk).cloned() } else { None }).unwrap_or_else(|| month_of(keep.mtime));
             let root = dec.dest_root.trim_matches('/');
             let base = if root.is_empty() { folder } else { format!("{}/{}", clean_name(root), folder) };
             let orig = kk.name().to_string();

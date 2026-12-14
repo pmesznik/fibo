@@ -731,3 +731,56 @@ fn rider_dst_follows_photo_rename_and_originals_folder() {
     assert!(rider_dst(&Key::new("C", "B/IMG_1.jpg.fibo.json"), &s, &d).is_none());
     assert!(rider_dst(&Key::new("D", "A/IMG_1.jpg.fibo.json"), &s, &d).is_none());
 }
+
+#[test]
+fn trip_folder_names_are_clean_and_ranged() {
+    assert_eq!(trip_folder("2025-07-03", "2025-07-03", Some("Sopot")), "2025-07-03 Sopot");
+    assert_eq!(trip_folder("2025-07-03", "2025-07-09", Some("Chorwacja")), "2025-07-03 - 2025-07-09 Chorwacja");
+    assert_eq!(trip_folder("2025-07-03", "2025-07-09", None), "2025-07-03 - 2025-07-09");
+    assert_eq!(trip_folder("2025-07-03", "2025-07-03", Some("A/B:C")), "2025-07-03 A_B_C");
+}
+
+#[test]
+fn trip_map_groups_gps_photos_into_one_trip_folder() {
+    use crate::geo_core::{days_from_civil, DateSrc, Kind, Meta, Names, Params};
+    let nearest = |lat: f64, lon: f64| if (lat - 54.44).abs() < 0.5 && (lon - 18.56).abs() < 0.5 { Some("Sopot".to_string()) } else { None };
+    let is_place = |_: &str| false;
+    let names = Names { nearest: &nearest, is_place: &is_place };
+    let mut metas = vec![];
+    for i in 0..20 {
+        let t = days_from_civil(2025, 7, 3 + (i % 3)) * 86400 + (10 + i / 3) * 3600;
+        metas.push(Meta { path: format!("C:\\Tel\\IMG_{i}.jpg"), dir: "C:\\Tel".into(), size: 1000 + i as u64, mtime: 0, kind: Kind::Photo, local: Some(t), utc: Some(t), tz_known: false, src: DateSrc::Exif, lat: Some(54.44), lon: Some(18.56), bad_date: false });
+    }
+    let to_key = |p: &str| p.strip_prefix("C:\\").map(|r| Key::new("C", &r.replace('\\', "/")));
+    let m = trip_map(&metas, &names, &Params { home_km: 0.0, ..Params::default() }, &to_key);
+    assert_eq!(m.len(), 20, "{m:?}");
+    let folders: HashSet<&String> = m.values().collect();
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders.into_iter().next().unwrap(), "2025-07-03 - 2025-07-05 Sopot");
+}
+
+#[test]
+fn plan_uses_trip_folder_only_when_enabled_and_name_wins() {
+    let mut w = World::new("trips1");
+    for d in ["C", "E", "K"] {
+        w.disk(d);
+    }
+    w.put("C", "Telefon/DCIM/d.jpg", &blob(4, 3000), T0);
+    w.put("C", "Telefon/DCIM/e.jpg", &blob(5, 3000), T0);
+    let inv = w.inventory();
+    let mut d = decisions(&w);
+    let mut trips = HashMap::new();
+    trips.insert(Key::new("C", "Telefon/DCIM/d.jpg"), "2025-07-03 Sopot".to_string());
+    let dest = |p: &Plan, n: &str| p.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with(n)).and_then(|s| s.dst.clone()).unwrap().rel;
+    let off = build_plan_with(&inv, &d, 1, &trips);
+    assert!(dest(&off, "d.jpg").starts_with("Porzadek/2023-"), "{}", dest(&off, "d.jpg"));
+    d.trips = true;
+    let on = build_plan_with(&inv, &d, 1, &trips);
+    assert_eq!(dest(&on, "d.jpg"), "Porzadek/2025-07-03 Sopot/d.jpg");
+    assert!(dest(&on, "e.jpg").starts_with("Porzadek/2023-"), "zdjęcie poza wyjazdem zostaje w folderze miesiąca");
+    d.dirs.insert(dir_key("C", "Telefon/DCIM"), DirDecision { role: Role::Collect, name: Some("Moje".into()) });
+    let named = build_plan_with(&inv, &d, 1, &trips);
+    assert_eq!(dest(&named, "d.jpg"), "Porzadek/Moje/d.jpg");
+    assert!(check_plan(&inv, &on, &HashSet::from(["C".to_string(), "E".to_string(), "K".to_string()])).is_empty());
+    let _ = fs::remove_dir_all(&w.base);
+}
