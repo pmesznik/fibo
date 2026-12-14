@@ -419,6 +419,7 @@ export type BookConnected = { id: string; root: string; label: string; total: nu
 export type BookBucket = { groups: number; files: number; bytes: number }
 export type BookMap = { single: BookBucket; oneDisk: BookBucket; multi: BookBucket; byDisks: number[]; unresolved: number; unchecked: number; uncheckedCloud: number; files: number; disks: number }
 export type BookSingle = { disk: string; diskName: string; rel: string; size: number; mtime: number; similar: number }
+export type BookFound = { disk: string; diskName: string; rel: string; size: number; mtime: number; photo: boolean; disks: number }
 export type BookCopy = { disk: string; diskName: string; rel: string; size: number; mtime: number; confirmed: boolean }
 export type GuardItem = { path: string; verdict: 'safe' | 'offline' | 'last' | 'unknown'; disks: number; note: string }
 export type GuardReport = { safe: number; offline: number; last: number; unknown: number; items: GuardItem[] }
@@ -428,6 +429,7 @@ export const bookDisks = () => invoke<BookDisk[]>('book_disks')
 export const bookConnected = () => invoke<BookConnected[]>('book_connected')
 export const bookSummary = () => invoke<BookMap>('book_summary')
 export const bookSingles = (disk: string | null, limit = 50, offset = 0) => invoke<BookSingle[]>('book_singles', { disk, limit, offset })
+export const bookSearch = (query: string, disk: string | null, kind: 0 | 1 | 2, from: number | null, to: number | null, limit = 50, offset = 0) => invoke<BookFound[]>('book_search', { query, disk, kind, from, to, limit, offset })
 export const bookCopies = (disk: string, rel: string) => invoke<BookCopy[]>('book_copies', { disk, rel })
 export const bookRename = (disk: string, name: string) => invoke<void>('book_rename', { disk, name })
 export const bookForget = (disk: string) => invoke<void>('book_forget', { disk })

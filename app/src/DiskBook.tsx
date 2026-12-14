@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { Pause, RefreshCw } from './FiboIcons'
 import {
-  bookAck, bookConnected, bookControl, bookCopies, bookDisks, bookForget, bookRename, bookReport, bookScan, bookSingles, bookState, bookSummary,
+  bookAck, bookConnected, bookControl, bookCopies, bookDisks, bookForget, bookRename, bookReport, bookScan, bookSearch, bookSingles, bookState, bookSummary,
   diskopsReportSave, pickFolder,
-  type BookConnected, type BookCopy, type BookDisk, type BookEvent, type BookMap, type BookOutcome, type BookSingle, type BookState, type BookSummaryRun,
+  type BookConnected, type BookCopy, type BookDisk, type BookFound, type BookEvent, type BookMap, type BookOutcome, type BookSingle, type BookState, type BookSummaryRun,
 } from './api'
 
 /**
@@ -12,7 +12,7 @@ import {
  * Mapa kopii pokazuje, ile identycznych kopii (ten sam SHA-256) ma każde zdjęcie i na ilu dyskach, i które są w jednym egzemplarzu.
  * Zakładka tylko czyta dyski i zapisuje własną bazę; niczego nie przenosi ani nie usuwa.
  */
-type Step = 1 | 2
+type Step = 1 | 2 | 3
 const fmt = (n: number) => Math.round(n).toLocaleString('pl-PL')
 export const fmtSize = (n: number) => n >= 1e12 ? `${(n / 1e12).toFixed(2).replace('.', ',')} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e11 ? 0 : 1).replace('.', ',')} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1).replace('.', ',')} MB` : `${Math.max(0, Math.round(n / 1e3))} KB`
 const day = (t: number | null) => (t ? new Date(t * 1000).toLocaleDateString('pl-PL') : 'nigdy')
@@ -53,6 +53,9 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
   const [rep, setRep] = useState('')
   const [repOpen, setRepOpen] = useState(false)
   const [repSaved, setRepSaved] = useState('')
+  const [q, setQ] = useState({ text: '', disk: '', kind: 0 as 0 | 1 | 2, from: '', to: '' })
+  const [found, setFound] = useState<BookFound[] | null>(null)
+  const [foundMore, setFoundMore] = useState(false)
   const alive = useRef(true)
   const PAGE = 50
 
@@ -70,6 +73,14 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
       setSingles((s) => (offset === 0 ? rows : [...s, ...rows])); setMore(rows.length === PAGE)
     } catch (e) { if (alive.current) setErr(String(e)) }
   }, [])
+  const search = async (offset = 0) => {
+    const t = (d: string, end: boolean) => (d ? Math.floor(new Date(`${d}T${end ? '23:59:59' : '00:00:00'}`).getTime() / 1000) : null)
+    try {
+      const rows = await bookSearch(q.text, q.disk || null, q.kind, t(q.from, false), t(q.to, true), PAGE, offset)
+      if (!alive.current) return
+      setErr(''); setFound((f) => (offset === 0 || !f ? rows : [...f, ...rows])); setFoundMore(rows.length === PAGE)
+    } catch (e) { if (alive.current) setErr(String(e)) }
+  }
   useEffect(() => { onBusy?.(scanning) }, [scanning, onBusy])
 
   const finished = useCallback((d: BookState['done']) => {
@@ -202,6 +213,38 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
       )}
     </>
   )
+  else if (step === 3) body = (
+    <>
+      <div className="head"><div><h1 className="h1">Szukaj w księdze</h1><p className="sub">Szuka po nazwie pliku i nazwach folderów na wszystkich dyskach z księgi, także odłączonych. Data to data pliku. Tylko odczyt: niczego nie przenosi ani nie usuwa.</p></div></div>
+      <form className="sec" onSubmit={(e) => { e.preventDefault(); search() }} style={{ display: 'grid', gap: 10, gridTemplateColumns: 'repeat(auto-fill,minmax(200px,1fr))', alignItems: 'end' }}>
+        <label>Szukaj<input type="search" value={q.text} placeholder="np. Gdańsk 2019" onChange={(e) => setQ({ ...q, text: e.target.value })} /></label>
+        <label>Dysk<select value={q.disk} onChange={(e) => setQ({ ...q, disk: e.target.value })}><option value="">Wszystkie dyski</option>{disks.map((d) => <option key={d.id} value={d.id}>{d.name}{d.online ? '' : ' (odłączony)'}</option>)}</select></label>
+        <label>Rodzaj<select value={q.kind} onChange={(e) => setQ({ ...q, kind: Number(e.target.value) as 0 | 1 | 2 })}><option value={0}>Zdjęcia i filmy</option><option value={1}>Tylko zdjęcia</option><option value={2}>Tylko filmy</option></select></label>
+        <label>Data pliku od<input type="date" value={q.from} onChange={(e) => setQ({ ...q, from: e.target.value })} /></label>
+        <label>Data pliku do<input type="date" value={q.to} onChange={(e) => setQ({ ...q, to: e.target.value })} /></label>
+        <button className="hook" type="submit">Szukaj</button>
+      </form>
+      {err && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{err}</div></div>}
+      {found && (
+        <div className="sec" role="region" aria-label="Wyniki wyszukiwania" aria-live="polite">
+          {found.length === 0 ? <b>Nic nie znaleziono. Sprawdź pisownię albo zmień filtry.</b> : (
+            <>
+              <b>{fmt(found.length)}{foundMore ? '+' : ''} {found.length === 1 ? 'wynik' : 'wyników'}</b>
+              <ul style={{ listStyle: 'none', margin: '8px 0 0', padding: 0 }}>
+                {found.map((f) => (
+                  <li key={`${f.disk}|${f.rel}`} style={{ padding: '4px 0', borderTop: '1px solid var(--line)' }}>
+                    <span className="mono"><bdi>{f.rel}</bdi></span>
+                    <div className="muted" style={{ fontSize: 12.5 }}>{f.diskName}{disks.find((d) => d.id === f.disk)?.online ? '' : ' (odłączony)'} · {fmtSize(f.size)} · {day(f.mtime)}</div>
+                  </li>
+                ))}
+              </ul>
+              {foundMore && <button style={{ marginTop: 8 }} onClick={() => search(found.length)}>Pokaż więcej</button>}
+            </>
+          )}
+        </div>
+      )}
+    </>
+  )
   else body = (
     <>
       <div className="head"><div><h1 className="h1">Mapa kopii</h1><p className="sub">Kopia to plik o identycznej zawartości (ten sam pełny SHA-256), na dowolnym dysku z księgi. Podobne zdjęcia nie są liczone jako kopie.</p></div></div>
@@ -272,9 +315,10 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
       {body}
       {reportPanel}
       <div className="dock glass"><div className="row">
-        {step === 2 && <button onClick={() => setStep(1)}>← Wstecz: dyski</button>}
+        {step !== 1 && <button onClick={() => setStep(1)}>← Wstecz: dyski</button>}
         <span className="muted" style={{ fontSize: 13 }}>{map ? `${fmt(map.disks)} dysków w księdze · ${fmt(map.files)} plików` : ''}</span>
         <span style={{ flex: 1 }} />
+        {step !== 3 && <button disabled={!map || map.files === 0} onClick={() => setStep(3)}>Szukaj</button>}
         <button onClick={showReport}>Raport tekstowy</button>
         {step === 1 && <button className="hook" disabled={!map || map.files === 0} onClick={() => setStep(2)}>Dalej: mapa kopii</button>}
       </div></div>
