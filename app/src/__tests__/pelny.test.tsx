@@ -25,6 +25,8 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'pelny_analyze': view = { ...view, stage: 2, disks: args.disks, analysis }; return view
       case 'pelny_set_options': view = { ...view, decisions: { ...view.decisions, ...args.options }, stale: { ...view.stale, plan: !!view.plan } }; return view
       case 'pelny_set_skip': view = { ...view, decisions: { ...view.decisions, skip: args.skip ? args.files.map((f: string[]) => f.join('|')) : [] } }; return view
+      case 'pelny_proposals': return [{ auto: '2025-07-12 - 2025-07-16 Split', name: view.decisions.folderNames?.['2025-07-12 - 2025-07-16 Split'] ?? '2025-07-12 - 2025-07-16 Split', files: 28, year: false, sample: ['x/a.jpg'] }, { auto: '2024', name: '2024', files: 10, year: true, sample: ['x/b.jpg'] }]
+      case 'pelny_set_folder_name': view = { ...view, decisions: { ...view.decisions, folderNames: args.name ? { [args.auto]: args.name } : {} } }; return view
       case 'pelny_stage': view = { ...view, stage: args.stage }; return view
       case 'pelny_dirs': return { total: 1, rows: [{ ...dir, role: view.decisions.dirs['ser:AAAA|Telefon/DCIM']?.role ?? 'neutral' }] }
       case 'pelny_set_dirs': view = { ...view, decisions: { ...view.decisions, dirs: { 'ser:AAAA|Telefon/DCIM': { role: args.changes[0].role, name: null } } }, stale: { ...view.stale, plan: !!view.plan } }; return view
@@ -194,5 +196,18 @@ describe('Pełny porządek (etapy 1-4)', () => {
     await screen.findByText(/Pominięte przez Ciebie \(1\)/)
     fireEvent.click(screen.getByRole('button', { name: 'Przywróć do planu' }))
     await waitFor(() => expect(invoked.filter((i) => i.cmd === 'pelny_set_skip').pop()?.args.skip).toBe(false))
+  })
+
+  it('etap 4: propozycje wyjazdów, zmiana nazwy przebudowuje plan', async () => {
+    view = { ...baseView, stage: 4, disks: ['ser:AAAA'], analysis, decisions: { ...baseView.decisions, trips: true }, plan: { version: 1, moves: 40, dups: 55, notes: [], backupFiles: 40, backupBytes: 1e9, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    const inp = (await screen.findByLabelText('Nazwa folderu dla 2025-07-12 - 2025-07-16 Split')) as HTMLInputElement
+    expect(inp.value).toBe('2025-07-12 - 2025-07-16 Split')
+    expect(screen.getByText('rok')).toBeTruthy()
+    fireEvent.change(inp, { target: { value: 'Chorwacja 2025' } })
+    fireEvent.blur(inp)
+    await waitFor(() => expect(invoked.find((i) => i.cmd === 'pelny_set_folder_name')?.args).toEqual({ auto: '2025-07-12 - 2025-07-16 Split', name: 'Chorwacja 2025' }))
+    await waitFor(() => expect(invoked.some((i) => i.cmd === 'pelny_build')).toBe(true))
   })
 })

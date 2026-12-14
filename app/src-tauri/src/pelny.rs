@@ -444,6 +444,28 @@ pub async fn pelny_set_options(app: AppHandle, options: Options) -> Result<View,
     .map_err(|e| e.to_string())?
 }
 
+type Layout = Arc<HashMap<core::Key, String>>;
+static LAYOUT: Mutex<Option<(String, Layout)>> = Mutex::new(None);
+
+/// Foldery wyjazdów, wydarzeń i lat (propozycje programu) z pamięci podręcznej: liczone od nowa tylko po zmianie analizy albo zbioru folderów „zbierz”
+/// (czytanie EXIF jest wolne, a zmiana nazwy folderu go nie unieważnia). `need_trips`: bez opcji układania wynik jest pusty.
+fn layout_cached(app: &AppHandle, mounts: &HashMap<String, PathBuf>, need_trips: bool) -> Result<Layout, String> {
+    let (inv, dec, an) = with(app, |w| Ok((w.inv.clone(), w.decisions.clone(), w.an_rev)))?;
+    if need_trips && !dec.trips {
+        return Ok(Arc::new(HashMap::new()));
+    }
+    let collect: Vec<&String> = dec.dirs.iter().filter(|(_, d)| d.role == Role::Collect).map(|(k, _)| k).collect();
+    let key = format!("{an}|{}|{}", mounts.keys().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(","), collect.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(";"));
+    if let Some((k, v)) = LAYOUT.lock().map_err(|e| e.to_string())?.as_ref() {
+        if *k == key {
+            return Ok(v.clone());
+        }
+    }
+    let v: Layout = Arc::new(trip_folders(&inv, &dec, mounts));
+    *LAYOUT.lock().map_err(|e| e.to_string())? = Some((key, v.clone()));
+    Ok(v)
+}
+
 /// Foldery wyjazdów dla zdjęć z folderów „zbierz”: EXIF (GPS i data) czytany z dysków podłączonych teraz, grupowanie jak w Katalogach zdjęć.
 fn trip_folders(inv: &Inventory, dec: &Decisions, mounts: &HashMap<String, PathBuf>) -> HashMap<core::Key, String> {
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -470,10 +492,7 @@ pub async fn pelny_build(app: AppHandle) -> Result<View, String> {
         let mounts = connected(&app)?;
         let conn: HashSet<String> = mounts.keys().cloned().collect();
         // Foldery wyjazdów liczymy poza blokadą stanu (czytanie EXIF może potrwać).
-        let trips = {
-            let (inv, dec) = with(&app, |w| Ok((w.inv.clone(), w.decisions.clone())))?;
-            if dec.trips { trip_folders(&inv, &dec, &mounts) } else { HashMap::new() }
-        };
+        let trips = layout_cached(&app, &mounts, true)?;
         with(&app, |w| {
             if w.analysis.is_none() {
                 return Err("Najpierw wykonaj analizę".into());
@@ -1162,6 +1181,73 @@ pub async fn pelny_set_skip(app: AppHandle, files: Vec<(String, String)>, skip: 
                     w.decisions.skip.insert(key);
                 } else {
                     w.decisions.skip.remove(&key);
+                }
+            }
+            w.dec_rev += 1;
+            save(&app, w);
+            Ok(view(&app, w))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* ===== Propozycje folderów (wyjazdy, wydarzenia, lata): podgląd, zmiana nazw, scalanie ===== */
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Proposal {
+    /// Nazwa zaproponowana przez program (klucz zmian).
+    pub auto: String,
+    /// Nazwa, która zostanie użyta (własna albo zaproponowana).
+    pub name: String,
+    pub files: usize,
+    /// Rok-folder (4 cyfry) albo wyjazd/wydarzenie.
+    pub year: bool,
+    pub sample: Vec<String>,
+}
+
+/// Lista proponowanych folderów z liczbą zdjęć i kilkoma przykładami. Tylko odczyt.
+#[tauri::command]
+pub async fn pelny_proposals(app: AppHandle) -> Result<Vec<Proposal>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mounts = connected(&app)?;
+        let dec = with(&app, |w| Ok(w.decisions.clone()))?;
+        if !dec.trips {
+            return Ok(vec![]);
+        }
+        let lay = layout_cached(&app, &mounts, true)?;
+        let mut by: std::collections::BTreeMap<String, Vec<&core::Key>> = Default::default();
+        for (k, f) in lay.iter() {
+            by.entry(f.clone()).or_default().push(k);
+        }
+        Ok(by
+            .into_iter()
+            .map(|(auto, mut ks)| {
+                ks.sort();
+                let name = dec.folder_names.get(&auto).filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| auto.clone());
+                Proposal { year: auto.len() == 4 && auto.chars().all(|c| c.is_ascii_digit()), files: ks.len(), sample: ks.iter().take(3).map(|k| k.rel.clone()).collect(), name, auto }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Własna nazwa proponowanego folderu (None albo pusta = wróć do propozycji). Ta sama nazwa dla dwóch folderów je scala. Plan staje się nieaktualny.
+#[tauri::command]
+pub async fn pelny_set_folder_name(app: AppHandle, auto: String, name: Option<String>) -> Result<View, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        with(&app, |w| {
+            if BUSY.load(Ordering::SeqCst) || backup_running() || exec_running() {
+                return Err("Trwa próba na sucho, kopia zapasowa albo wykonanie. Poczekaj na jej koniec albo ją przerwij.".into());
+            }
+            match name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && *n != auto) {
+                Some(n) => {
+                    w.decisions.folder_names.insert(auto, core::clean_name(&n));
+                }
+                None => {
+                    w.decisions.folder_names.remove(&auto);
                 }
             }
             w.dec_rev += 1;

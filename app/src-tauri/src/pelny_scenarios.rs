@@ -890,3 +890,33 @@ fn skipping_the_collected_copy_makes_the_other_copy_witness_the_original() {
     assert!(check_plan(&inv, &p, &conn).is_empty(), "{:?}", check_plan(&inv, &p, &conn));
     let _ = fs::remove_dir_all(&w.base);
 }
+
+#[test]
+fn proposed_folder_names_can_be_renamed_and_two_folders_merged() {
+    let mut w = World::new("names1");
+    for d in ["C", "E", "K"] {
+        w.disk(d);
+    }
+    for n in ["a", "b", "c"] {
+        w.put("C", &format!("Telefon/DCIM/{n}.jpg"), &blob(n.as_bytes()[0] as u64, 3000), T0);
+    }
+    let inv = w.inventory();
+    let mut d = decisions(&w);
+    d.trips = true;
+    let mut trips = HashMap::new();
+    trips.insert(Key::new("C", "Telefon/DCIM/a.jpg"), "2025-07-12 Split".to_string());
+    trips.insert(Key::new("C", "Telefon/DCIM/b.jpg"), "2025-07-14 Trogir".to_string());
+    trips.insert(Key::new("C", "Telefon/DCIM/c.jpg"), "2025-07-20 Zadar".to_string());
+    let dest = |p: &Plan, n: &str| p.steps.iter().find(|s| s.kind == StepKind::Move && s.src.rel.ends_with(n)).and_then(|s| s.dst.clone()).unwrap().rel;
+    // Zmiana nazwy.
+    d.folder_names.insert("2025-07-20 Zadar".into(), "Wakacje Chorwacja / koniec".into());
+    // Scalenie: dwa foldery dostają tę samą nazwę.
+    d.folder_names.insert("2025-07-12 Split".into(), "Chorwacja 2025".into());
+    d.folder_names.insert("2025-07-14 Trogir".into(), "Chorwacja 2025".into());
+    let p = build_plan_with(&inv, &d, 1, &trips);
+    assert_eq!(dest(&p, "a.jpg"), "Porzadek/Chorwacja 2025/a.jpg");
+    assert_eq!(dest(&p, "b.jpg"), "Porzadek/Chorwacja 2025/b.jpg");
+    assert_eq!(dest(&p, "c.jpg"), "Porzadek/Wakacje Chorwacja _ koniec/c.jpg", "znak / jest czyszczony z nazwy");
+    assert!(check_plan(&inv, &p, &w.connected()).is_empty());
+    let _ = fs::remove_dir_all(&w.base);
+}
