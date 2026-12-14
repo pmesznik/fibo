@@ -141,7 +141,10 @@ describe('Pełny porządek (etapy 1-4)', () => {
     view = { ...baseView, stage: 7, disks: ['ser:AAAA'], analysis, plan: { version: 1, moves: 4, dups: 6, notes: [], backupFiles: 1, backupBytes: 1e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
     const { PelnyPorzadek } = await import('../PelnyPorzadek')
     render(<PelnyPorzadek say={() => {}} />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Sprawdź wynik (SHA-256)' }))
+    const verifyBtn = await screen.findByRole('button', { name: 'Sprawdź wynik (SHA-256)' })
+    // przycisk jest wyłączony, dopóki stan wykonania się nie wczyta; klik w wyłączony nic nie robi (to była przyczyna niestabilności)
+    await waitFor(() => expect((verifyBtn as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(verifyBtn)
     await screen.findByText(/Sprawdzono 10 kroków, w porządku 9/)
     expect(screen.getByText(/brak żywego egzemplarza/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Cofnij porządki' }))
