@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
-  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyReport, pelnyReset, pelnySetDirs, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
-  type BookDisk, type BookEvent, type PelnyBackup, type PelnyExec, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
+  pelnyAnalyze, pelnyApplyHints, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
+  type BookDisk, type BookEvent, type PelnyBackup, type PelnyEmptyRow, type PelnySweep, type PelnyExec, type PelnyDir, type PelnyRole, type PelnyStep, type PelnyView,
 } from './api'
 
 /**
@@ -403,6 +403,9 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
   const [sure, setSure] = useState(false)
   const [all, setAll] = useState(false)
   const [undoAsk, setUndoAsk] = useState(false)
+  const [empties, setEmpties] = useState<PelnyEmptyRow[] | null>(null)
+  const [emptyOff, setEmptyOff] = useState<Set<string>>(new Set())
+  const [swept, setSwept] = useState<PelnySweep | null>(null)
   const alive = useRef(true)
   const refresh = useCallback(async () => { try { const r = await pelnyExecState(); if (alive.current) setX(r) } catch (e) { onErr(String(e)) } }, [onErr])
   useEffect(() => { alive.current = true; refresh(); return () => { alive.current = false } }, [refresh, view.plan?.version])
@@ -462,6 +465,23 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
           {undoAsk && <><span className="muted" style={{ fontSize: 13 }}>Oryginały wrócą na dawne miejsca; nowe egzemplarze trafią do kwarantanny cofnięcia (nic nie jest kasowane).</span><button className="danger" onClick={async () => { setUndoAsk(false); await act(() => pelnyUndo(null)) }}>Tak, cofnij wszystko</button><button onClick={() => setUndoAsk(false)}>Nie</button></>}
         </div>
         {x && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>Wykonane kroki: {fmt(x.done)}, pominięte: {fmt(x.skipped)}, cofnięte: {fmt(x.undone)} z {fmt(x.total)}.</p>}
+      </div>
+      <div className="sec">
+        <h2 className="h2" style={{ margin: '0 0 6px' }}>Puste foldery</h2>
+        <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>Po przeniesieniach zostają puste foldery źródłowe. Pokażę tylko te, które są naprawdę puste (bez żadnego pliku, także ukrytego). Nic nie zniknie, dopóki nie klikniesz „Usuń zaznaczone do Kosza”.</p>
+        <button disabled={!x || x.running || x.done === 0} onClick={async () => { try { setSwept(null); const r = await pelnyEmptyList(); setEmpties(r); setEmptyOff(new Set()) } catch (e) { onErr(String(e)) } }}>Pokaż puste foldery</button>
+        {empties && empties.length === 0 && <p className="muted" style={{ fontSize: 13 }}>Nie ma pustych folderów do sprzątnięcia.</p>}
+        {empties && empties.length > 0 && (
+          <>
+            <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0' }}>
+              {empties.map((r) => { const id = `${r.disk}|${r.rel}`; return (
+                <li key={id}><label style={{ display: 'flex', gap: 8, alignItems: 'center' }}><input type="checkbox" aria-label={`Usuń pusty folder ${r.path}`} checked={!emptyOff.has(id)} onChange={(e) => setEmptyOff((o) => { const n = new Set(o); if (e.target.checked) n.delete(id); else n.add(id); return n })} /> <bdi className="mono" style={{ fontSize: 13 }}>{r.path}</bdi></label></li>
+              ) })}
+            </ul>
+            <button className="danger" disabled={empties.every((r) => emptyOff.has(`${r.disk}|${r.rel}`))} onClick={async () => { try { const pick = empties.filter((r) => !emptyOff.has(`${r.disk}|${r.rel}`)).map((r) => [r.disk, r.rel] as [string, string]); setSwept(await pelnyEmptyClean(pick)); setEmpties(null) } catch (e) { onErr(String(e)) } }}>Usuń zaznaczone do Kosza</button>
+          </>
+        )}
+        {swept && <p role="status" style={{ fontSize: 13 }}>Usunięto puste foldery: {fmt(swept.removed)}.{swept.skipped.length > 0 && <> Pominięto: {swept.skipped.slice(0, 5).join('; ')}</>}</p>}
       </div>
       {x?.verify && (
         <div className={`verdict ${x.verify.problems.length ? 'warn' : 'ok'}`} role="status"><span style={{ fontSize: 22 }}>{x.verify.problems.length ? '!' : '✓'}</span><div>

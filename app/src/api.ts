@@ -512,5 +512,9 @@ export const pelnyExecState = () => invoke<PelnyExec>('pelny_exec_state')
 export const pelnyExecStart = () => invoke<PelnyExec>('pelny_exec_start')
 export const pelnyExecControl = (cmd: 'pause' | 'resume' | 'cancel') => invoke<void>('pelny_exec_control', { cmd })
 export const pelnyExecDecide = (what: string, answer: 'skip' | 'rename', all: boolean, step: number | null) => invoke<PelnyExec>('pelny_exec_decide', { what, answer, all, step })
+export type PelnyEmptyRow = { disk: string; rel: string; path: string }
+export type PelnySweep = { removed: number; skipped: string[] }
+export const pelnyEmptyList = () => invoke<PelnyEmptyRow[]>('pelny_empty_list')
+export const pelnyEmptyClean = (dirs: [string, string][]) => invoke<PelnySweep>('pelny_empty_clean', { dirs })
 export const pelnyVerify = () => invoke<PelnyExec>('pelny_verify')
 export const pelnyUndo = (only: number[] | null = null) => invoke<PelnyExec>('pelny_undo', { only })
