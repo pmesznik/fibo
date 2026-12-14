@@ -1449,6 +1449,8 @@ mod tests {
         }
     }
 
+    /// Testy kwarantanny dzielą jeden folder w korzeniu dysku (volume_root), więc nie mogą iść równolegle (to była przyczyna losowych awarii).
+    static QUARANTINE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("fibo-diskops-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -1504,6 +1506,7 @@ mod tests {
 
     #[test]
     fn network_source_goes_to_quarantine_not_trash() {
+        let _q = QUARANTINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r = tmp("quar");
         let (s, k, d) = (r.join("kopia"), r.join("orig"), r.join("cel"));
         mk(&s);
@@ -1518,6 +1521,7 @@ mod tests {
 
     #[test]
     fn quarantine_empty_checks_copy_and_deletes() {
+        let _q = QUARANTINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r = tmp("qempty");
         let (s, k, d) = (r.join("kopia"), r.join("orig"), r.join("cel"));
         mk(&s);
@@ -1559,6 +1563,7 @@ mod tests {
 
     #[test]
     fn trash_action_refused_without_recycle_bin() {
+        let _q = QUARANTINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r = tmp("nobin");
         let (s, k) = (r.join("kopia"), r.join("orig"));
         mk(&s);
@@ -1612,6 +1617,7 @@ mod tests {
 
     #[test]
     fn release_file_goes_to_quarantine_without_bin_and_never_deletes() {
+        let _q = QUARANTINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r = tmp("relfile");
         mk(&r);
         let f = r.join("a.jpg");
