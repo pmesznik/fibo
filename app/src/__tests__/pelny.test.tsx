@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react'
+
+// Na wolnym Windowsie w CI kreator potrafi się wczytywać dłużej niż domyślna sekunda.
+configure({ asyncUtilTimeout: 5000 })
 
 const invoked: { cmd: string; args?: any }[] = []
 const disk = (o: object) => ({ id: 'ser:AAAA', name: 'Zdjęcia 2019', label: 'F', fs: 'NTFS', total: 2e12, mount: 'E:\\', lastSeen: 1, lastScan: 1_700_000_000, complete: true, files: 1000, bytes: 4e11, checked: 1000, unchecked: 0, cloud: 0, uniqueFiles: 12, uniqueBytes: 3e9, unresolved: 0, stats: null, online: true, nowAt: 'E:\\', ...o })
