@@ -34,6 +34,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   const [resetAsk, setResetAsk] = useState(false)
   const [quickStep, setQuickStep] = useState('')
   const [quickNote, setQuickNote] = useState('')
+  const [loadSecs, setLoadSecs] = useState(0)
   const alive = useRef(true)
 
   const names = (id: string | null) => (id ? disks.find((d) => d.id === id)?.name ?? id : '')
@@ -52,6 +53,8 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
     return () => { alive.current = false; subs.forEach((p) => p.then((f) => f())) }
   }, [reloadDisks])
   useEffect(() => { onBusy?.(!!busy) }, [busy, onBusy])
+  // Licznik czasu wczytywania: po kilku sekundach pojawia się wyjście („Zacznij od nowa”), żeby ekran nigdy nie wisiał bez drogi dalej.
+  useEffect(() => { if (view) return; const t = setInterval(() => setLoadSecs((x) => x + 1), 1000); return () => clearInterval(t) }, [view])
 
   const run = async <T,>(label: string, f: () => Promise<T>): Promise<T | undefined> => {
     setErr(''); setBusy(label)
@@ -98,7 +101,23 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   }
   const showReport = async () => { try { setRep(await pelnyReport()) } catch (e) { setRep(`Nie udało się zrobić raportu: ${e}`) } }
 
-  if (!view) return <div className="dc"><div className="head"><div><h1 className="h1">Pełny porządek</h1><p className="sub">Wczytuję…</p></div></div>{err && <div className="verdict warn" role="alert"><div>{err}</div></div>}</div>
+  if (!view) return (
+    <div className="dc">
+      <div className="head"><div><h1 className="h1">Pełny porządek</h1><p className="sub">Wczytuję zapisany stan kreatora… ({loadSecs} s)</p></div></div>
+      <ProgressPanel title="Wczytuję zapisany stan kreatora" indeterminate note="Program odczytuje zapisany wcześniej spis i Twoje wybory z dysku tego komputera. Nic nie jest zmieniane na Twoich dyskach. Przy bardzo dużych spisach to może potrwać." />
+      {err && <div className="verdict warn" role="alert"><div>{err}</div></div>}
+      {(loadSecs >= 6 || err) && (
+        <div className="sec" role="note">
+          <b>Wczytywanie trwa dłużej niż zwykle.</b>
+          <p className="muted" style={{ margin: '6px 0' }}>Możesz poczekać albo zacząć kreator od nowa. „Zacznij od nowa” kasuje tylko Twoje wybory i plan w kreatorze. Dyski, pliki, kopie zapasowe i Księga dysków zostają bez żadnych zmian.</p>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <button title="Próbuje jeszcze raz odczytać zapisany stan. Niczego nie zmienia." onClick={() => { setErr(''); setLoadSecs(0); pelnyState().then((v) => { if (alive.current) { setView(v); setPick(new Set(v.disks)) } }).catch((e) => setErr(String(e))) }}>Spróbuj ponownie</button>
+            <button className="danger" title="Czyści wybory i plan w kreatorze. Dyski, pliki i Księga dysków zostają bez zmian." onClick={() => { setErr(''); pelnyReset().then((v) => { if (alive.current) { setView(v); setPick(new Set()) } }).catch((e) => setErr(String(e))) }}>Zacznij od nowa</button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
 
   const stale = (s: number) => (s === 2 && view.stale.analysis) || (s === 4 && (view.stale.plan || (view.plan && view.stale.dry && !!view.dry)))
   const reached = (s: number) => s === 1 || (s >= 2 && !!view.analysis) || (s >= 4 && !!view.plan)

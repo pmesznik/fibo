@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 // Na wolnym Windowsie w CI kreator potrafi się wczytywać dłużej niż domyślna sekunda.
 configure({ asyncUtilTimeout: 5000 })
@@ -11,6 +11,7 @@ const disks = [disk({}), disk({ id: 'ser:BBBB', name: 'Kopie', nowAt: 'G:\\' }),
 const analysis = { disks: 2, files: 2000, bytes: 8e11, dupGroups: 40, dupExtraFiles: 55, dupExtraBytes: 2e9, singleFiles: 900, singleBytes: 4e11, unchecked: 3, cloud: 2, special: 0, dirs: 7 }
 const baseView = { stage: 1, disks: [] as string[], analysis: null as any, decisions: { dirs: {}, targetDisk: null, destRoot: 'Porzadek', dedupe: true, backupMode: 'full', backupDisk: null }, stale: { analysis: false, plan: false, dry: false }, plan: null as any, dry: null as any, busy: false }
 let view: any = { ...baseView }
+let hang = false
 const baseBackup = { running: false, paused: false, progress: null, outcome: null, ready: false, files: 3, done: 0, skipped: 0, halted: null, batch: null, canStart: true, whyNot: null }
 let backup: any = { ...baseBackup }
 const baseExec = { running: false, paused: false, progress: null, outcome: null, canStart: true, whyNot: null, total: 10, done: 0, skipped: 0, undone: 0, finished: false, decision: null, librarySkipped: 0, verify: null, undo: null, skipReasons: [] }
@@ -22,7 +23,8 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: async (cmd: string, args?: any) => {
     invoked.push({ cmd, args })
     switch (cmd) {
-      case 'pelny_state': return view
+      case 'pelny_state': if (hang) return new Promise(() => {}); return view
+      case 'pelny_reset': hang = false; view = { ...baseView }; return view
       case 'book_disks': return disks
       case 'book_state': return { scanning: false, paused: false, event: null, done: null, note: null }
       case 'pelny_analyze': view = { ...view, stage: 2, disks: args.disks, analysis }; return view
@@ -170,6 +172,24 @@ describe('Pełny porządek (etapy 1-4)', () => {
     fireEvent.click(screen.getByRole('checkbox'))
     await waitFor(() => expect((screen.getByRole('button', { name: 'Zacznij wykonanie' }) as HTMLButtonElement).disabled).toBe(false))
     expect((screen.getByRole('button', { name: 'Zacznij wykonanie' }) as HTMLButtonElement).title).toMatch(/Nic nie kasuje/)
+  })
+
+  it('wczytywanie, które wisi: pokazuje licznik i po kilku sekundach „Zacznij od nowa”, które wraca do czystego kreatora bez ruszania dysków', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      hang = true
+      const { PelnyPorzadek } = await import('../PelnyPorzadek')
+      render(<PelnyPorzadek say={() => {}} />)
+      expect(await screen.findByText(/Wczytuję zapisany stan kreatora/, { selector: 'p' })).toBeTruthy()
+      expect(screen.queryByRole('button', { name: 'Zacznij od nowa' })).toBeNull()
+      await act(async () => { vi.advanceTimersByTime(7000) })
+      const btn = await screen.findByRole('button', { name: 'Zacznij od nowa' })
+      expect(screen.getByText(/Dyski, pliki, kopie zapasowe i Księga dysków zostają bez żadnych zmian/)).toBeTruthy()
+      fireEvent.click(btn)
+      await waitFor(() => expect(invoked.some((i) => i.cmd === 'pelny_reset')).toBe(true))
+      await screen.findByLabelText('Co dzieje się na tym etapie')
+      expect(invoked.some((i) => ['pelny_exec_start', 'pelny_backup_start', 'pelny_undo'].includes(i.cmd))).toBe(false)
+    } finally { hang = false; vi.useRealTimers() }
   })
 
   it('nieaktualna analiza i plan są oznaczone w pasku etapów', async () => {
