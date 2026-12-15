@@ -578,3 +578,126 @@ fn sidecar_follows_a_photo_renamed_after_a_collision() {
     let rep = undo_run(&plan, "B1", &w.live(), &j, &Ctl::default(), None).unwrap();
     assert!(abs(&w.mounts["C"], "Telefon/DCIM/d.jpg.xmp").is_file(), "xmp wrócił: {:?}", rep.problems);
 }
+
+/* ===== Audyt założeń: jedno kliknięcie = plan na papierze, nic nie ginie, wszystko do cofnięcia ===== */
+
+fn count_under(w: &World, top: &str) -> usize {
+    w.inventory().files.iter().filter(|f| f.rel.split('/').next() == Some(top)).count()
+}
+
+/// Cały tor: plan (tylko odczyt) → kopia zapasowa (tylko dopisuje) → wykonanie (przenosi, kwarantanna) → weryfikacja → cofnięcie przywraca dokładnie stan wyjściowy.
+#[test]
+fn audit_full_path_changes_nothing_until_execute_and_undo_restores_the_start() {
+    let w = world("audit1");
+    let start = live_set(&w);
+    let files_start = w.inventory().files.len();
+    let inv = w.inventory();
+    let plan = build_plan(&inv, &decisions(&w), 1);
+    // Samo budowanie planu i kontrola niczego nie zmieniają.
+    assert!(check_plan(&inv, &plan, &w.connected()).is_empty());
+    assert_eq!(w.inventory().files.len(), files_start);
+    // Kopia zapasowa: oryginały stoją, przybywają tylko pliki w folderze kopii.
+    let j = Journal::new(&w.base.join("d.jsonl"));
+    let out = run_backup(&Run { plan: &plan, batch: "B1", live: &w.live(), journal: &j, ctl: &Ctl::default(), progress: &nobprog, hook: &nohook }).unwrap();
+    assert!(matches!(out, BackupOutcome::Done { .. }), "{out:?}");
+    assert_eq!(live_set(&w), start, "kopia zapasowa nie rusza oryginałów");
+    assert!(count_under(&w, BDIR) > 0, "jest kopia zapasowa jedynych egzemplarzy");
+    assert_eq!(count_under(&w, QDIR), 0);
+    // Wykonanie: nic nie jest kasowane (liczba plików w sumie rośnie o kopie, a żywa treść się zachowuje).
+    let before = contents(&w);
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { .. }), "{out:?}");
+    assert_eq!(contents(&w), before);
+    assert!(count_under(&w, QDIR) > 0);
+    let v = verify_run(&plan, "B1", &w.live(), &j, &Ctl::default());
+    assert!(v.problems.is_empty(), "{v:?}");
+    // Cofnięcie: żywe pliki wracają na dawne miejsca, kwarantanna jest pusta.
+    let rep = undo_run(&plan, "B1", &w.live(), &j, &Ctl::default(), None).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+    assert_eq!(live_set(&w), start, "po cofnięciu jest dokładnie stan wyjściowy");
+    // Cofnięcie niczego nie kasuje: nowe egzemplarze (przeniesione kopie) idą do kwarantanny cofnięcia, a żywa treść zostaje ta sama.
+    assert_eq!(contents(&w), before);
+    assert!(count_under(&w, QDIR) <= plan.moves(), "w kwarantannie tylko odłożone nowe egzemplarze");
+}
+
+/// Kroki odznaczone przez użytkownika zostają nietknięte w pełnym przebiegu: plik leży na miejscu i nie ma go w kwarantannie.
+#[test]
+fn audit_unticked_steps_are_untouched_in_a_full_run() {
+    let w = world("audit2");
+    let inv = w.inventory();
+    let mut d = decisions(&w);
+    d.skip.insert("C|Telefon/DCIM/d.jpg".into());
+    d.skip.insert("C|Telefon/DCIM/a.jpg".into());
+    let plan = build_plan_with(&inv, &d, 1, &HashMap::new());
+    assert!(check_plan(&inv, &plan, &w.connected()).is_empty());
+    assert!(!plan.steps.iter().any(|s| s.src.rel == "Telefon/DCIM/d.jpg" || s.src.rel == "Telefon/DCIM/a.jpg"), "odznaczone nie są w planie");
+    let j = Journal::new(&w.base.join("d.jsonl"));
+    let out = run_backup(&Run { plan: &plan, batch: "B1", live: &w.live(), journal: &j, ctl: &Ctl::default(), progress: &nobprog, hook: &nohook }).unwrap();
+    assert!(matches!(out, BackupOutcome::Done { .. }));
+    let out = run_ok(&w, &plan, &j);
+    assert!(matches!(out, ExecOutcome::Finished { .. }), "{out:?}");
+    let live = live_set(&w);
+    assert!(live.iter().any(|(d, r, _)| d == "C" && r == "Telefon/DCIM/d.jpg"), "d.jpg zostało na miejscu");
+    assert!(live.iter().any(|(d, r, _)| d == "C" && r == "Telefon/DCIM/a.jpg"), "a.jpg zostało na miejscu");
+    assert!(!w.inventory().files.iter().any(|f| f.rel.starts_with(QDIR) && (f.rel.ends_with("d.jpg") || f.rel.ends_with("/a.jpg") && f.disk == "C" && f.rel.contains("DCIM"))), "odznaczone nie trafiły do kwarantanny");
+}
+
+/// Dysk, którego nie ma wśród podłączonych (odłączony), nie bierze udziału: jego plików nie ma w planie i nic na nim się nie zmienia, a jego kopie nie są świadkami.
+#[test]
+fn audit_disk_missing_from_the_inventory_is_never_a_witness_and_stays_untouched() {
+    let w = world("audit3");
+    let full = w.inventory();
+    let e_before: Vec<_> = full.files.iter().filter(|f| f.disk == "E").map(|f| (f.rel.clone(), f.sha.clone())).collect();
+    // Spis tylko z C i K: E jest odłączony.
+    let inv = Inventory::new(full.files.iter().filter(|f| f.disk != "E").cloned().collect());
+    let mut d = decisions(&w);
+    d.target_disk = None;
+    d.dirs.remove(&dir_key("E", "Stare"));
+    let plan = build_plan(&inv, &d, 1);
+    assert!(plan.steps.iter().all(|s| s.src.disk != "E" && s.dst.as_ref().map_or(true, |k| k.disk != "E") && s.wit.as_ref().map_or(true, |k| k.disk != "E")), "E nie występuje w planie");
+    // Duplikat b.jpg jest tylko między E i C: bez E nie ma świadka, więc C/Foto/Londyn 2025/b.jpg nie wolno ruszać.
+    assert!(!plan.steps.iter().any(|s| s.src.rel == "Foto/Londyn 2025/b.jpg"));
+    let j = Journal::new(&w.base.join("d.jsonl"));
+    let _ = run_backup(&Run { plan: &plan, batch: "B1", live: &w.live(), journal: &j, ctl: &Ctl::default(), progress: &nobprog, hook: &nohook }).unwrap();
+    let _ = run_ok(&w, &plan, &j);
+    let e_after: Vec<_> = w.inventory().files.iter().filter(|f| f.disk == "E").map(|f| (f.rel.clone(), f.sha.clone())).collect();
+    assert_eq!(e_before, e_after, "dysk E nietknięty");
+}
+
+/// Przerwanie w KAŻDYM punkcie pełnego toru z odznaczonym krokiem i wyjazdami: po wznowieniu ten sam wynik, a treść nigdy nie ginie.
+#[test]
+fn audit_crash_everywhere_with_skips_resumes_to_the_same_result() {
+    let reference = {
+        let w = world("audit4ref");
+        let inv = w.inventory();
+        let mut d = decisions(&w);
+        d.skip.insert("C|Telefon/DCIM/d.jpg".into());
+        let plan = build_plan_with(&inv, &d, 1, &HashMap::new());
+        let j = Journal::new(&w.base.join("d.jsonl"));
+        run_backup(&Run { plan: &plan, batch: "B1", live: &w.live(), journal: &j, ctl: &Ctl::default(), progress: &nobprog, hook: &nohook }).unwrap();
+        run_ok(&w, &plan, &j);
+        live_set(&w)
+    };
+    for crash_at in 0..40usize {
+        let w = world(&format!("audit4_{crash_at}"));
+        let before = contents(&w);
+        let inv = w.inventory();
+        let mut d = decisions(&w);
+        d.skip.insert("C|Telefon/DCIM/d.jpg".into());
+        let plan = build_plan_with(&inv, &d, 1, &HashMap::new());
+        let j = Journal::new(&w.base.join("d.jsonl"));
+        run_backup(&Run { plan: &plan, batch: "B1", live: &w.live(), journal: &j, ctl: &Ctl::default(), progress: &nobprog, hook: &nohook }).unwrap();
+        let n = Cell::new(0usize);
+        let hook = |_: &str| -> Result<(), String> {
+            n.set(n.get() + 1);
+            if n.get() == crash_at + 1 { Err("zanik prądu".into()) } else { Ok(()) }
+        };
+        let first = exec_with(&w, &plan, &j, &Ctl::default(), &hook);
+        assert!(contents(&w).is_superset(&before), "żadna treść nie zginęła po awarii w punkcie {crash_at}");
+        if first.is_err() || !matches!(first, Ok(ExecOutcome::Finished { .. })) {
+            let out = run_ok(&w, &plan, &j);
+            assert!(matches!(out, ExecOutcome::Finished { .. }), "wznowienie po punkcie {crash_at}: {out:?}");
+        }
+        assert_eq!(live_set(&w), reference, "ten sam wynik po awarii w punkcie {crash_at}");
+    }
+}

@@ -138,6 +138,40 @@ describe('Pełny porządek (etapy 1-4)', () => {
     }
   })
 
+  it('dostępność: na każdym etapie każdy przycisk, pole i tabela mają czytelną nazwę, a przyciski robiące zmiany mówią o tym', async () => {
+    const plan = { version: 1, moves: 40, dups: 55, notes: [], backupFiles: 3, backupBytes: 9e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] }
+    for (const st of [1, 2, 3, 4, 5, 6, 7]) {
+      view = { ...baseView, stage: st, disks: ['ser:AAAA', 'ser:BBBB'], analysis, plan: st >= 4 ? plan : null }
+      exec = { ...baseExec, done: st === 7 ? 3 : 0, finished: st === 7 }
+      const { PelnyPorzadek } = await import('../PelnyPorzadek')
+      const r = render(<PelnyPorzadek say={() => {}} />)
+      await screen.findByLabelText('Co dzieje się na tym etapie')
+      await new Promise((res) => setTimeout(res, 50))
+      const name = (el: Element) => (el.getAttribute('aria-label') ?? el.textContent ?? '').trim() || el.getAttribute('title') || ''
+      for (const b of r.container.querySelectorAll('button')) expect(name(b), `etap ${st}: przycisk bez nazwy`).not.toBe('')
+      for (const i of r.container.querySelectorAll('input:not([type=hidden]), select, textarea')) {
+        const labelled = i.getAttribute('aria-label') || i.closest('label') || (i.id && r.container.querySelector(`label[for="${i.id}"]`))
+        expect(!!labelled, `etap ${st}: pole bez etykiety (${i.outerHTML.slice(0, 80)})`).toBe(true)
+      }
+      for (const t of r.container.querySelectorAll('table')) expect(t.querySelectorAll('th[scope=col]').length, `etap ${st}: tabela bez nagłówków kolumn`).toBeGreaterThan(0)
+      r.unmount()
+    }
+  })
+
+  it('etap 6: „Zacznij wykonanie” mówi wprost, że przenosi pliki, i jest nieaktywny, dopóki nie ma zgody', async () => {
+    view = { ...baseView, stage: 6, disks: ['ser:AAAA', 'ser:BBBB'], analysis, plan: { version: 1, moves: 40, dups: 55, notes: [], backupFiles: 3, backupBytes: 9e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
+    exec = { ...baseExec }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    const start = (await screen.findByRole('button', { name: 'Zacznij wykonanie' })) as HTMLButtonElement
+    expect(start.disabled).toBe(true)
+    expect(start.title).toMatch(/zgodę/)
+    expect(await screen.findByText(/dopóki nie zaznaczysz zgody/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('checkbox'))
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Zacznij wykonanie' }) as HTMLButtonElement).disabled).toBe(false))
+    expect((screen.getByRole('button', { name: 'Zacznij wykonanie' }) as HTMLButtonElement).title).toMatch(/Nic nie kasuje/)
+  })
+
   it('nieaktualna analiza i plan są oznaczone w pasku etapów', async () => {
     view = { ...baseView, stage: 2, disks: ['ser:AAAA'], analysis, stale: { analysis: true, plan: false, dry: false } }
     const { PelnyPorzadek } = await import('../PelnyPorzadek')
