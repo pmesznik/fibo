@@ -371,7 +371,14 @@ pub fn clean_name(s: &str) -> String {
     let t: String = s.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 32 { '_' } else { c }).collect();
     let t = t.trim().trim_end_matches('.').trim().to_string();
     if t.is_empty() || t == ".." {
-        "Bez nazwy".into()
+        return "Bez nazwy".into();
+    }
+    // Windows nie pozwala utworzyć folderu o nazwie zastrzeżonej (CON, NUL, COM1 …, także z rozszerzeniem): krok planu kończyłby się błędem.
+    let stem = t.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0');
+    if reserved {
+        format!("_{t}")
     } else {
         t
     }
