@@ -42,4 +42,15 @@ describe('Pełny porządek: jedno kliknięcie', () => {
     expect(pickBackupDisk([disk({ id: 'a', total: 1e12, bytes: 9e11 }), disk({ id: 'b', total: 2e12, bytes: 1e12 })])).toBe('b')
     expect(pickBackupDisk([disk({ online: false })])).toBeNull()
   })
+  it('gdy dysk kopii jest dyskiem źródłowym planu, próbuje następnego', async () => {
+    const calls: string[] = []
+    const disks = [disk({ id: 'a', nowAt: 'E:\\', total: 1e12 }), disk({ id: 'b', name: 'B', nowAt: 'G:\\', total: 4e12 })]
+    const d = deps(disks, calls)
+    let backup: string | null = null
+    d.options = async (o) => { backup = o.backupDisk; calls.push('options:' + o.backupDisk); return { decisions: { targetDisk: null, destRoot: 'Porzadek', backupDisk: o.backupDisk } } as any }
+    d.build = async () => ({ decisions: { targetDisk: null, destRoot: 'Porzadek', backupDisk: backup }, plan: { violations: backup === 'b' ? [{ code: 'backup_same_disk', message: '', step: null }] : [] } } as any)
+    const r = await runQuick(d, () => {})
+    expect(r.ok && r.backupDisk).toBe('a')
+    expect(calls.filter((c) => c.startsWith('options'))).toEqual(['options:b', 'options:a'])
+  })
 })

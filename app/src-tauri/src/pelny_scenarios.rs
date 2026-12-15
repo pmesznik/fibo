@@ -604,6 +604,11 @@ fn custom_names_and_months_are_used_and_sanitised() {
     assert!(dsts.contains(&"Porzadek/2023-11/a.jpg".to_string()), "{dsts:?}");
     assert!(dsts.contains(&"Porzadek/Londyn_ wakacje_2023/b.jpg".to_string()), "{dsts:?}");
     assert_eq!(clean_name("..") , "Bez nazwy");
+    assert_eq!(clean_name("CON"), "_CON");
+    assert_eq!(clean_name("nul.txt"), "_nul.txt");
+    assert_eq!(clean_name("Com1"), "_Com1");
+    assert_eq!(clean_name("COM0"), "COM0");
+    assert_eq!(clean_name("Console"), "Console");
 }
 
 /* ===== Przebiegi losowe: plan przyjęty przez kontrolę nigdy nie gubi treści ===== */
