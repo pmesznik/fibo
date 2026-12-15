@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
-import { runQuick } from './pelnyQuick'
+import { quickSummary, runQuick } from './pelnyQuick'
 import { ProgressPanel } from './ProgressPanel'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
@@ -85,7 +85,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
         build: () => pelnyBuild(),
         dry: () => pelnyDryRun(),
       }, setQuickStep)
-      if (r.ok) { apply(r.view); setQuickNote('Plan gotowy. Nic nie zostało zmienione na dyskach. Przejrzyj plan, a dopiero potem przejdź do kopii zapasowej i wykonania.') }
+      if (r.ok) { apply(r.view); const q = quickSummary(r, names); setQuickNote(q.text); if (q.blocked) setErr('Plan z jednego kliknięcia jest zablokowany: sprawdź etap 4.') }
       else setErr(r.reason)
       await reloadDisks()
     } catch (e) { setErr(String(e)) } finally { setQuickStep(''); if (alive.current) setBusy('') }
@@ -459,7 +459,7 @@ function Proposals({ view, busy, onName }: { view: PelnyView; busy: boolean; onN
     <div className="sec">
       <h3>Proponowane foldery ({rows.length})</h3>
       <p className="muted" style={{ fontSize: 13, margin: '0 0 6px' }}>Wyjazdy (miejsce z GPS i data), wydarzenia (dzień z wieloma zdjęciami) i lata. Możesz zmienić nazwę. Ta sama nazwa dla dwóch folderów scala je w jeden. Pusta nazwa wraca do propozycji. Zmiana tylko przebudowuje plan, nic nie rusza plików.</p>
-      <table><thead><tr><th>Propozycja</th><th className="n">Zdjęcia</th><th>Przykłady</th><th style={{ width: 280 }}>Nazwa folderu</th></tr></thead>
+      <table><thead><tr><th scope="col">Propozycja</th><th scope="col" className="n">Zdjęcia</th><th scope="col">Przykłady</th><th scope="col" style={{ width: 280 }}>Nazwa folderu</th></tr></thead>
         <tbody>
           {rows.slice(0, 200).map((r) => (
             <tr key={r.auto}>
@@ -490,7 +490,7 @@ function StepList({ view, names, onSkip }: { view: PelnyView; names: (id: string
     <div className="sec">
       <h3>Kroki planu</h3>
       <label>Pokaż: <select aria-label="Rodzaj kroków" value={kind} onChange={(e) => setKind(e.target.value)}><option value="">wszystkie</option><option value="move">przeniesienia</option><option value="dup">duplikaty do kwarantanny</option></select></label>
-      <table style={{ marginTop: 8 }}><thead><tr><th>Co</th><th>Skąd</th><th>Dokąd / co zostaje</th><th className="n">Rozmiar</th><th></th><th>Wykonać?</th></tr></thead>
+      <table style={{ marginTop: 8 }}><thead><tr><th scope="col">Co</th><th scope="col">Skąd</th><th scope="col">Dokąd / co zostaje</th><th scope="col" className="n">Rozmiar</th><th scope="col"></th><th scope="col">Wykonać?</th></tr></thead>
         <tbody>
           {steps.map((s) => (
             <tr key={s.i}>

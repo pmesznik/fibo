@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { pickBackupDisk, runQuick, type QuickDeps } from '../pelnyQuick'
+import { pickBackupDisk, quickSummary, runQuick, type QuickDeps } from '../pelnyQuick'
 import type { BookDisk } from '../api'
 
 const disk = (o: Partial<BookDisk>): BookDisk => ({ id: 'a', name: 'A', label: '', fs: 'NTFS', total: 1e12, mount: 'E:\\', lastSeen: 1, lastScan: 1, complete: true, files: 1, bytes: 1e11, checked: 1, unchecked: 0, cloud: 0, uniqueFiles: 0, uniqueBytes: 0, unresolved: 0, stats: null, online: true, nowAt: 'E:\\', ...o })
@@ -41,5 +41,26 @@ describe('Pełny porządek: jedno kliknięcie', () => {
   it('dysk na kopię: największe wolne miejsce wśród podłączonych', () => {
     expect(pickBackupDisk([disk({ id: 'a', total: 1e12, bytes: 9e11 }), disk({ id: 'b', total: 2e12, bytes: 1e12 })])).toBe('b')
     expect(pickBackupDisk([disk({ online: false })])).toBeNull()
+  })
+
+  const okRes = (plan: any, dry: any) => ({ ok: true as const, backupDisk: 'b', scanned: ['A', 'B'], view: { plan, dry, decisions: { backupDisk: 'b' } } as any })
+  const plan = { version: 1, moves: 12, dups: 5, notes: [], backupFiles: 12, backupBytes: 1e9, backupMode: 'full' as const, backupDisk: 'b', violations: [] as any[] }
+  it('podsumowanie mówi, co przeskanowano, co zawiera plan, gdzie pójdzie kopia i że nic nie zmieniono', () => {
+    const q = quickSummary(okRes(plan, { canRun: true }), (id) => (id === 'b' ? 'Dysk B' : ''))
+    expect(q.blocked).toBe(false)
+    expect(q.text).toMatch(/Przeskanowano dyski: A, B/)
+    expect(q.text).toMatch(/12 przeniesień/)
+    expect(q.text).toMatch(/Dysk B/)
+    expect(q.text).toMatch(/Nic nie zostało zmienione/)
+  })
+  it('zablokowany plan albo odrzucona próba NIE jest nazwana gotowym', () => {
+    const a = quickSummary(okRes({ ...plan, violations: [{ code: 'x', message: 'm' }] }, { canRun: true }), () => 'B')
+    expect(a.blocked).toBe(true)
+    expect(a.text).toMatch(/zablokowany/)
+    const b = quickSummary(okRes(plan, { canRun: false }), () => 'B')
+    expect(b.blocked).toBe(true)
+    const c = quickSummary(okRes(null, null), () => 'B')
+    expect(c.blocked).toBe(true)
+    expect(c.text).toMatch(/Plan nie powstał/)
   })
 })
