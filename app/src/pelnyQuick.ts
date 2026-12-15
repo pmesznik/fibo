@@ -22,7 +22,7 @@ export function backupCandidates(disks: BookDisk[]): string[] {
   return disks.filter((d) => d.online && d.lastScan).sort((a, b) => (b.total - b.bytes) - (a.total - a.bytes)).map((d) => d.id)
 }
 
-export type QuickResult = { ok: true; view: PelnyView; backupDisk: string | null } | { ok: false; reason: string }
+export type QuickResult = { ok: true; view: PelnyView; backupDisk: string | null; scanned: string[] } | { ok: false; reason: string }
 
 export async function runQuick(d: QuickDeps, step: (s: string) => void): Promise<QuickResult> {
   const online = (await d.disks()).filter((x) => x.online && x.nowAt)
@@ -52,5 +52,18 @@ export async function runQuick(d: QuickDeps, step: (s: string) => void): Promise
   }
   step('Próba na sucho…')
   v = await d.dry()
-  return { ok: true, view: v, backupDisk: v.decisions.backupDisk ?? backupDisk }
+  return { ok: true, view: v, backupDisk: v.decisions.backupDisk ?? backupDisk, scanned: used.map((x) => x.name) }
+}
+
+/** Uczciwe podsumowanie jednego kliknięcia: co przeskanowano, co zawiera plan, na jaki dysk pójdzie kopia i czy plan jest zablokowany. Zawsze mówi, że nic nie zostało zmienione. */
+export function quickSummary(r: Extract<QuickResult, { ok: true }>, diskName: (id: string | null) => string): { blocked: boolean; text: string } {
+  const p = r.view.plan
+  const dry = r.view.dry
+  const head = `Przeskanowano dyski: ${r.scanned.join(', ') || '(żaden)'}. `
+  if (!p) return { blocked: true, text: `${head}Plan nie powstał. Wejdź do etapu 4 i zbuduj go ręcznie. Nic nie zostało zmienione na dyskach.` }
+  const blocked = p.violations.length > 0 || (!!dry && !dry.canRun)
+  const bk = p.backupMode === 'full' ? ` Kopia zapasowa jedynych egzemplarzy (${p.backupFiles} plików) pójdzie na dysk ${diskName(p.backupDisk) || '(nie wybrano)'}; dysk wybrałem automatycznie (najwięcej wolnego miejsca), możesz go zmienić w etapie 3.` : ''
+  const body = `Plan: ${p.moves} przeniesień zdjęć z folderów zbiorczych, ${p.dups} duplikatów do kwarantanny (zawsze zostaje jedna kopia).${bk}`
+  if (blocked) return { blocked, text: `${head}${body} UWAGA: plan jest zablokowany albo próba na sucho go odrzuciła, więc nic nie może się wykonać. Powody są w etapie 4. Nic nie zostało zmienione na dyskach.` }
+  return { blocked, text: `${head}${body} Nic nie zostało zmienione na dyskach. Przejrzyj plan w etapie 4, a dopiero potem przejdź do kopii zapasowej i wykonania.` }
 }
