@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,9 @@ use crate::pelny_core::{self as core, Analysis, BackupMode, DirDecision, DirStat
 static CTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static BUSY: AtomicBool = AtomicBool::new(false);
 static W: Mutex<Option<Wizard>> = Mutex::new(None);
+/// Jedno wczytanie sesji naraz (kilka poleceń startuje równolegle) i numer „pokolenia”: reset w trakcie wczytywania unieważnia je.
+static INIT: Mutex<()> = Mutex::new(());
+static GEN: AtomicU32 = AtomicU32::new(0);
 static BCTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static ECTL: OnceLock<Arc<Ctl>> = OnceLock::new();
 static EX: Mutex<ExecLive> = Mutex::new(ExecLive { running: false, paused: false, progress: None, outcome: None, verify: None, undo: None });
@@ -102,14 +105,16 @@ fn stamp_of(app: &AppHandle, disks: &[String]) -> Result<String, String> {
     Ok(disks.iter().map(|d| rows.iter().find(|r| &r.id == d).map(|r| format!("{}:{}:{}", d, r.last_scan.unwrap_or(0), r.files)).unwrap_or_else(|| format!("{d}:?"))).collect::<Vec<_>>().join("|"))
 }
 
-fn load(app: &AppHandle, disks: &[String]) -> Result<(Inventory, Analysis, String), String> {
+fn load(app: &AppHandle, disks: &[String], hints: bool) -> Result<(Inventory, Analysis, String), String> {
     let conn = connected(app)?;
     let b = book(app)?;
     // Tylko dyski podłączone: kopie na odłączonych nie są świadkami i nie są ruszane.
     let use_disks: Vec<String> = disks.iter().filter(|d| conn.contains_key(*d)).cloned().collect();
     let inv = Inventory::new(b.inventory(&use_disks)?);
     let mut a = core::analyze(&inv);
-    content_hints(&inv, &conn, &mut a);
+    if hints {
+        content_hints(&inv, &conn, &mut a);
+    }
     Ok((inv, a, stamp_of(app, disks)?))
 }
 
@@ -216,26 +221,71 @@ fn view(app: &AppHandle, w: &Wizard) -> View {
 }
 
 /// Odtwarza kreator z zapisanej sesji (po restarcie programu), jeśli w pamięci go jeszcze nie ma.
+/// Czysty stan kreatora (etap 1, bez wyborów).
+fn fresh_wizard() -> Wizard {
+    Wizard { stage: 1, disks: vec![], inv: Arc::new(Inventory::default()), analysis: None, stamp: String::new(), an_rev: 0, decisions: Decisions::default(), dec_rev: 0, plan: None, dry: None, plan_version: 0, run: None }
+}
+
 fn ensure(app: &AppHandle) -> Result<(), String> {
     if lock(|w| w.is_some()) {
         return Ok(());
     }
+    // Tylko jedno wczytanie naraz: reszta poleceń czeka na gotowy stan zamiast powtarzać ciężką pracę.
+    let _guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if lock(|w| w.is_some()) {
+        return Ok(());
+    }
+    let epoch = GEN.load(Ordering::SeqCst);
     let saved: Saved = session_path(app).ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let mut w = Wizard { stage: saved.stage.max(1), disks: saved.disks.clone(), inv: Arc::new(Inventory::default()), analysis: None, stamp: String::new(), an_rev: 0, decisions: saved.decisions, dec_rev: 0, plan: None, dry: None, plan_version: saved.plan_version, run: saved.run };
+    let mut want_hints = false;
     if !saved.disks.is_empty() && saved.stage >= 2 {
-        if let Ok((inv, a, st)) = load(app, &saved.disks) {
+        // Szybkie wczytanie bez czytania zdjęć z dysków (EXIF dla podpowiedzi liczy się potem w tle).
+        if let Ok((inv, a, st)) = load(app, &saved.disks, false) {
             w.inv = Arc::new(inv);
             w.analysis = Some(a);
             w.stamp = st;
             w.an_rev = 1;
+            want_hints = true;
         }
     }
-    lock(|slot| {
-        if slot.is_none() {
+    let installed = lock(|slot| {
+        if slot.is_none() && GEN.load(Ordering::SeqCst) == epoch {
             *slot = Some(w);
+            true
+        } else {
+            false
         }
     });
+    if installed && want_hints {
+        let app2 = app.clone();
+        std::thread::spawn(move || late_hints(&app2, epoch));
+    }
     Ok(())
+}
+
+/// Podpowiedzi z zawartości folderów (EXIF) po szybkim starcie: liczone w tle i dopisywane do analizy, o ile nic się w międzyczasie nie zmieniło.
+fn late_hints(app: &AppHandle, epoch: u32) {
+    let Some((inv, mut a, rev)) = lock(|w| w.as_ref().and_then(|w| w.analysis.clone().map(|a| (w.inv.clone(), a, w.an_rev)))) else { return };
+    let Ok(conn) = connected(app) else { return };
+    content_hints(&inv, &conn, &mut a);
+    lock(|slot| {
+        if GEN.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        if let Some(w) = slot.as_mut() {
+            if w.an_rev != rev {
+                return;
+            }
+            if let Some(cur) = w.analysis.as_mut() {
+                for d in cur.dir_stats.iter_mut().filter(|d| d.hint.is_empty()) {
+                    if let Some(n) = a.dir_stats.iter().find(|x| x.disk == d.disk && x.dir == d.dir) {
+                        d.hint = n.hint.clone();
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn with<R>(app: &AppHandle, f: impl FnOnce(&mut Wizard) -> Result<R, String>) -> Result<R, String> {
@@ -272,7 +322,7 @@ pub async fn pelny_analyze(app: AppHandle, disks: Vec<String>) -> Result<View, S
     }
     tauri::async_runtime::spawn_blocking(move || {
         ensure(&app)?;
-        let (inv, a, st) = load(&app, &disks)?;
+        let (inv, a, st) = load(&app, &disks, true)?;
         with(&app, |w| {
             // Dyski, które przestały być wybrane, znikają z decyzji (nie mogą zostać „sierotami” w planie).
             w.decisions.dirs.retain(|k, _| disks.iter().any(|d| k.starts_with(&format!("{d}|"))));
@@ -656,8 +706,9 @@ pub async fn pelny_reset(app: AppHandle) -> Result<View, String> {
         if let Ok(p) = session_path(&app) {
             let _ = fs::remove_file(p);
         }
-        lock(|w| *w = None);
-        ensure(&app)?;
+        // Reset nie czeka na ewentualne wolne wczytywanie: unieważnia je i od razu daje czysty stan.
+        GEN.fetch_add(1, Ordering::SeqCst);
+        lock(|w| *w = Some(fresh_wizard()));
         with(&app, |w| Ok(view(&app, w)))
     })
     .await
