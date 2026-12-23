@@ -290,9 +290,9 @@ button.ico:hover:not(:disabled) svg { scale:1.12; }
 button.ico svg, button.menu-item svg, #tabs button svg, .qa svg { transition:scale var(--dur-2) var(--spring), color var(--dur-2) var(--ease), translate var(--dur-2) var(--ease); }
 
 /* Główne działania: bursztyn z poświatą przy najechaniu. */
-.chip.accent, button.primary { background:linear-gradient(135deg, var(--hook), var(--hook-2)); border-color:transparent; color:var(--hook-ink); }
-.chip.accent:hover:not(:disabled), button.primary:hover:not(:disabled) { translate:0 -2px; box-shadow:var(--hook-glow); }
-.chip.accent svg, button.primary svg { color:var(--hook-ink); }
+.chip.accent, button.primary, button.hook:not(:disabled) { background:linear-gradient(135deg, var(--hook), var(--hook-2)); border-color:transparent; color:var(--hook-ink); }
+.chip.accent:hover:not(:disabled), button.primary:hover:not(:disabled), button.hook:hover:not(:disabled) { translate:0 -2px; box-shadow:var(--hook-glow); }
+.chip.accent svg, button.primary svg, button.hook:not(:disabled) svg { color:var(--hook-ink); }
 
 /* Pozycje menu: bursztynowa belka wysuwa się z lewej, ikona lekko przesuwa się w prawo. */
 button.menu-item { position:relative; }
@@ -470,6 +470,7 @@ table{width:100%;border-collapse:collapse;font-size:14px;table-layout:fixed}
 .dc .verdict.warn{border-color:var(--warn);background:color-mix(in srgb,var(--warn) 9%,var(--panel))}
 .dc .verdict.err{border-color:var(--err);background:color-mix(in srgb,var(--err) 9%,var(--panel))}
 .dc .verdict b{font-size:16px}
+.pp .verdict+*,.pp *+.verdict{margin-top:12px}
 .dc .cols{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);gap:14px}
 .dc .lg{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);margin-top:8px}
 .dc .lg i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}

@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -469,6 +469,16 @@ impl Plan {
     pub fn dups(&self) -> usize {
         self.steps.iter().filter(|s| s.kind == StepKind::Dup).count()
     }
+    /// Cel przenosin → pozycja kroku na liście (przy powtórzeniu pierwszy).
+    pub fn moves_by_dst(&self) -> HashMap<Key, usize> {
+        let mut m = HashMap::with_capacity(self.steps.len());
+        for (n, s) in self.steps.iter().enumerate().filter(|(_, s)| s.kind == StepKind::Move) {
+            if let Some(d) = &s.dst {
+                m.entry(d.clone()).or_insert(n);
+            }
+        }
+        m
+    }
     pub fn touched(&self) -> HashSet<Key> {
         self.steps.iter().flat_map(|s| [Some(s.src.clone()), s.dst.clone()]).flatten().collect()
     }
@@ -546,30 +556,32 @@ pub fn rider_dst(rider: &Key, owner_src: &Key, owner_dst: &Key) -> Option<Key> {
 /// Pliki towarzyszące → zdjęcie, do którego należą (ten sam folder, ta sama nazwa albo rdzeń nazwy). Plik, który pasuje do kilku zdjęć naraz
 /// (IMG_1.jpg i IMG_1.cr2 dzielą IMG_1.xmp), nie jedzie za żadnym: zostaje na miejscu.
 pub fn riders_of(inv: &Inventory) -> HashMap<Key, Key> {
-    let mut dirs: HashMap<(String, String), Vec<&FileRec>> = HashMap::new();
+    // Folder → nazwa (małe litery) → pliki, oraz folder → nazwa zdjęcia, do którego pasuje plik towarzyszący → pliki towarzyszące.
+    type ByName<'a> = HashMap<String, Vec<&'a FileRec>>;
+    let mut names: HashMap<(String, String), ByName> = HashMap::new();
+    let mut sides: HashMap<(String, String), ByName> = HashMap::new();
+    let stem = |n: &str| n.rsplit_once('.').map_or(n, |x| x.0).to_string();
     for f in inv.files.iter().filter(|f| Inventory::countable(f)) {
-        dirs.entry((f.disk.clone(), f.key().dir().to_lowercase())).or_default().push(f);
+        let k = f.key();
+        let (d, name) = ((f.disk.clone(), k.dir().to_lowercase()), k.name().to_lowercase());
+        if is_side_ext(&name) {
+            let base = name.strip_suffix(".fibo.json").map_or_else(|| stem(&name), String::from);
+            sides.entry(d.clone()).or_default().entry(base).or_default().push(f);
+        }
+        names.entry(d).or_default().entry(name).or_default().push(f);
     }
     let mut claim: HashMap<Key, Vec<Key>> = HashMap::new();
-    for fs_ in dirs.values() {
-        for f in fs_.iter().filter(|f| !is_side_ext(f.key().name())) {
-            let name = f.key().name().to_lowercase();
-            let stem = name.rsplit_once('.').map_or(name.clone(), |x| x.0.to_string());
-            for r in fs_.iter().filter(|r| is_side_ext(r.key().name())) {
-                let rn = r.key().name().to_lowercase();
-                let base = match rn.strip_suffix(".fibo.json") {
-                    Some(b) => b.to_string(),
-                    None => rn.rsplit_once('.').map_or(rn.clone(), |x| x.0.to_string()),
-                };
-                if base == stem || base == name {
-                    claim.entry(r.key()).or_default().push(f.key());
-                }
-            }
-            // Kopia oryginału sprzed edycji w podfolderze .originals.
-            if let Some(od) = dirs.get(&(f.disk.clone(), join_rel(&f.key().dir(), ORIGINALS).to_lowercase())) {
-                for r in od.iter().filter(|r| r.key().name().to_lowercase() == name) {
-                    claim.entry(r.key()).or_default().push(f.key());
-                }
+    for (d, files) in &names {
+        let side = sides.get(d);
+        // Kopia oryginału sprzed edycji w podfolderze .originals.
+        let originals = names.get(&(d.0.clone(), join_rel(&d.1, ORIGINALS)));
+        for (name, fs_) in files.iter().filter(|(n, _)| !is_side_ext(n)) {
+            let st = stem(name);
+            let by_stem = side.and_then(|m| m.get(&st)).into_iter().flatten();
+            let by_name = side.filter(|_| st != *name).and_then(|m| m.get(name)).into_iter().flatten();
+            let orig = originals.and_then(|m| m.get(name)).into_iter().flatten();
+            for r in by_stem.chain(by_name).chain(orig) {
+                claim.entry(r.key()).or_default().extend(fs_.iter().map(|f| f.key()));
             }
         }
     }
@@ -704,6 +716,10 @@ pub fn build_plan_with(inv: &Inventory, dec: &Decisions, version: u32, trips: &H
             }
         }
     }
+    let mut riders_by_owner: HashMap<&Key, std::collections::BTreeMap<&Key, &Key>> = HashMap::new();
+    for (r, o) in &riders {
+        riders_by_owner.entry(o).or_default().insert(r, o);
+    }
     let by_key = inv.by_key();
     for (_, g) in groups.iter() {
         let mut g: Vec<&FileRec> = g.iter().copied().filter(|f| !riders.get(&f.key()).map_or(false, |o| moving.contains(o))).collect();
@@ -733,7 +749,7 @@ pub fn build_plan_with(inv: &Inventory, dec: &Decisions, version: u32, trips: &H
             taken.insert((dst.disk.clone(), ci(&dst.rel)));
             final_key = dst.clone();
             moves.push(Step { i: 0, kind: StepKind::Move, src: kk.clone(), dst: Some(dst.clone()), wit: None, pre: pre_of(keep), rider_of: None });
-            for (rk, ok) in riders.iter().filter(|(_, o)| **o == kk).collect::<std::collections::BTreeMap<_, _>>() {
+            for (rk, ok) in riders_by_owner.remove(&kk).unwrap_or_default() {
                 if dec.skipped(rk) {
                     continue;
                 }
@@ -1022,6 +1038,8 @@ pub struct DryReport {
     pub skipped: u64,
     pub blocked: u64,
     pub violations: Vec<Violation>,
+    /// Interfejs pobiera kroki stronami (`pelny_steps`), a cała lista ważyłaby megabajty przy każdym odświeżeniu.
+    #[serde(skip)]
     pub steps: Vec<StepResult>,
     /// Ile bajtów trzeba skopiować między dyskami i ile jest wolne (dysk → (potrzeba z zapasem, wolne)).
     pub space: BTreeMap<String, (u64, Option<u64>)>,
@@ -1058,12 +1076,22 @@ pub fn dry_run(inv: &Inventory, plan: &Plan, connected: &HashSet<String>, live: 
         }
     }
     let mut need: BTreeMap<String, u64> = BTreeMap::new();
+    let mut blocked: HashMap<usize, String> = HashMap::new();
+    for v in &r.violations {
+        if let Some(i) = v.step {
+            blocked.entry(i).or_insert_with(|| v.message.clone());
+        }
+    }
+    let by_dst = plan.moves_by_dst();
+    let by_key = inv.by_key();
     for st in &plan.steps {
+        if ctl.get() == 2 {
+            break; // przerwano: wołający odrzuca niepełny wynik
+        }
         let mut res = StepResult { i: st.i, status: "ok".into(), why: String::new() };
-        let blocked_by_check = r.violations.iter().any(|v| v.step == Some(st.i));
-        if blocked_by_check {
+        if let Some(why) = blocked.remove(&st.i) {
             res.status = "block".into();
-            res.why = r.violations.iter().find(|v| v.step == Some(st.i)).map(|v| v.message.clone()).unwrap_or_default();
+            res.why = why;
         } else if ident_bad.contains(&st.src.disk) {
             res.status = "block".into();
             res.why = "Dysk źródłowy nie przeszedł sprawdzenia tożsamości.".into();
@@ -1114,9 +1142,10 @@ pub fn dry_run(inv: &Inventory, plan: &Plan, connected: &HashSet<String>, live: 
                                         res.status = "block".into();
                                         res.why = "Dysk z kopią niedostępny.".into();
                                     }
-                                    Some(wm) => {
+                                    Some(_) => {
                                         // Świadek jest sprawdzany tam, gdzie leży TERAZ: jeśli to cel przenosin, jeszcze go nie ma, więc patrzymy na źródło tego ruchu.
-                                        let wp = witness_now(plan, w, &wm, live);
+                                        let wk = by_dst.get(w).map_or(w, |&n| &plan.steps[n].src);
+                                        let wp = live.mount(&wk.disk).map_or_else(PathBuf::new, |m| abs(&m, &wk.rel));
                                         if !wp.is_file() {
                                             res.status = "skip".into();
                                             res.why = "Kopia, która miała zostać, nie istnieje.".into();
@@ -1126,6 +1155,9 @@ pub fn dry_run(inv: &Inventory, plan: &Plan, connected: &HashSet<String>, live: 
                                         } else if live.same_file(&sp, &wp) {
                                             res.status = "skip".into();
                                             res.why = "To ten sam plik (dowiązanie twarde), nie druga kopia.".into();
+                                        } else if !by_key.get(wk).map_or(false, |f| fs::metadata(&wp).map_or(false, |m| m.len() == f.size && secs(&m) == f.mtime)) {
+                                            res.status = "skip".into();
+                                            res.why = "Kopia, która miała zostać, zmieniła się od analizy.".into();
                                         } else if verify_witness_hash && hash_file(&wp, ctl, |_| {}).map_or(true, |h| h != st.pre.sha) {
                                             res.status = "skip".into();
                                             res.why = "Kopia ma inną zawartość niż przy analizie.".into();
@@ -1170,20 +1202,14 @@ pub fn dry_run(inv: &Inventory, plan: &Plan, connected: &HashSet<String>, live: 
     r
 }
 
-/// Gdzie świadek leży w tej chwili (przed przenosinami): jeśli jest celem kroku Move, to jego źródło.
-fn witness_now(plan: &Plan, w: &Key, wm: &Path, _live: &dyn Live) -> PathBuf {
-    if let Some(mv) = plan.steps.iter().find(|s| s.kind == StepKind::Move && s.dst.as_ref() == Some(w)) {
-        if let Some(m) = _live.mount(&mv.src.disk) {
-            return abs(&m, &mv.src.rel);
-        }
-    }
-    abs(wm, &w.rel)
-}
-
 /// Czy w miejscu docelowym coś jest, także pod nazwą różniącą się wielkością liter.
 pub fn case_exists(p: &Path) -> bool {
-    if p.exists() {
+    if fs::symlink_metadata(p).is_ok() {
         return true;
+    }
+    // Windows sam nie rozróżnia wielkości liter, więc powyższe wystarcza (listowanie całego folderu przy każdym pliku trwałoby na dysku sieciowym sekundy).
+    if cfg!(windows) {
+        return false;
     }
     let (Some(d), Some(n)) = (p.parent(), p.file_name()) else { return false };
     let n = n.to_string_lossy().to_lowercase();
@@ -1266,7 +1292,7 @@ pub struct Journal {
     pub path: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct JournalState {
     pub plan: Option<Plan>,
     pub batch: String,
@@ -1283,6 +1309,14 @@ impl Journal {
     }
     /// Zapis jednego wiersza z wymuszonym zapisem na dysk (po powrocie wiersz przetrwa wyłączenie prądu).
     pub fn append(&self, rec: &Rec) -> Result<(), String> {
+        self.write(rec, true)
+    }
+    /// Wpis o czymś, co już się stało (skopiowane, zrobione): bez czekania na dysk, utrwala go następny `append`. Gdyby zginął przy zaniku prądu,
+    /// wznowienie zobaczy „zamiar” i samo uzgodni krok z dyskiem (`reconcile_*`), dokładnie jak po awarii tuż przed tym wpisem.
+    pub fn note(&self, rec: &Rec) -> Result<(), String> {
+        self.write(rec, false)
+    }
+    fn write(&self, rec: &Rec, sync: bool) -> Result<(), String> {
         if let Some(d) = self.path.parent() {
             fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
@@ -1290,7 +1324,10 @@ impl Journal {
         let mut line = serde_json::to_string(rec).map_err(|e| e.to_string())?;
         line.push('\n');
         f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())
+        if sync {
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
     /// Odczyt odporny na urwany (niedokończony) ostatni wiersz.
     pub fn read(&self) -> Vec<Rec> {
@@ -1298,30 +1335,58 @@ impl Journal {
         t.lines().filter_map(|l| serde_json::from_str::<Rec>(l).ok()).collect()
     }
     pub fn state(&self) -> JournalState {
-        let mut s = JournalState { plan: None, batch: String::new(), steps: HashMap::new(), finished: false, halted: None, backup: HashMap::new(), backup_verified: false };
-        for r in self.read() {
-            match r {
-                Rec::Start { plan, batch, .. } => {
-                    s.plan = Some(plan);
-                    s.batch = batch;
-                }
-                Rec::Amend { plan, .. } => s.plan = Some(plan),
-                Rec::Step { i, st, .. } => {
-                    s.halted = None;
-                    s.steps.insert(i, st);
-                }
-                Rec::Halt { why, .. } => s.halted = Some(why),
-                Rec::Backup { disk, rel, st, .. } => {
-                    s.backup.insert(Key { disk, rel }, st);
-                    s.backup_verified = false;
-                    s.halted = None;
-                }
-                Rec::BackupVerified { .. } => s.backup_verified = true,
-                Rec::Finished { .. } => s.finished = true,
-                _ => {}
-            }
-        }
+        let mut s = JournalState::default();
+        self.read().into_iter().for_each(|r| s.apply(r));
         s
+    }
+    /// Po awarii ostatni wiersz może być urwany: zaczynamy od nowej linii, żeby następny wpis nie skleił się z resztką i nie przepadł.
+    pub fn mend(&self) {
+        crate::diskops_store::ensure_newline(&self.path);
+    }
+    /// Dociąga do `f` tylko wiersze dopisane od poprzedniego razu. Czytanie całego dziennika (z planem w środku) przy każdym pliku
+    /// kosztowało kwadrat liczby kroków: godziny przy stu tysiącach zdjęć.
+    pub fn catch_up(&self, f: &mut Follow) {
+        let Ok(mut file) = fs::File::open(&self.path) else { return };
+        let mut buf = Vec::new();
+        if file.seek(SeekFrom::Start(f.pos)).is_err() || file.read_to_end(&mut buf).is_err() {
+            return;
+        }
+        // Niedokończony wiersz zostaje na następny raz.
+        let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { return };
+        f.pos += end as u64 + 1;
+        buf[..end].split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Rec>(l).ok()).for_each(|r| f.st.apply(r));
+    }
+}
+
+/// Stan dziennika dociągany przyrostowo (`Journal::catch_up`).
+#[derive(Debug, Default)]
+pub struct Follow {
+    pub st: JournalState,
+    pos: u64,
+}
+
+impl JournalState {
+    fn apply(&mut self, r: Rec) {
+        match r {
+            Rec::Start { plan, batch, .. } => {
+                self.plan = Some(plan);
+                self.batch = batch;
+            }
+            Rec::Amend { plan, .. } => self.plan = Some(plan),
+            Rec::Step { i, st, .. } => {
+                self.halted = None;
+                self.steps.insert(i, st);
+            }
+            Rec::Halt { why, .. } => self.halted = Some(why),
+            Rec::Backup { disk, rel, st, .. } => {
+                self.backup.insert(Key { disk, rel }, st);
+                self.backup_verified = false;
+                self.halted = None;
+            }
+            Rec::BackupVerified { .. } => self.backup_verified = true,
+            Rec::Finished { .. } => self.finished = true,
+            _ => {}
+        }
     }
 }
 

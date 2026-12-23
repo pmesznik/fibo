@@ -141,6 +141,11 @@ pub(crate) mod sys {
             None => DriveKind::Network,
         }
     }
+    /// Dysk talerzowy (system zgłasza czas przesuwania głowicy). Nieznany rodzaj, np. część przejściówek USB: false.
+    pub fn spinning(root: &Path) -> bool {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        disks.list().iter().any(|d| d.mount_point() == root && d.kind() == sysinfo::DiskKind::HDD)
+    }
     pub fn space(root: &Path) -> Option<(u64, u64)> {
         Some((fs2::total_space(root).ok()?, fs2::available_space(root).ok()?))
     }

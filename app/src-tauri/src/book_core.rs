@@ -55,6 +55,10 @@ pub trait Vols {
     fn parallelism(&self, _v: &Volume) -> usize {
         2
     }
+    /// Ile plików czytać naraz W CAŁOŚCI. Dysk talerzowy przy kilku długich odczytach naraz skacze głowicą i zwalnia, więc tam jeden po drugim.
+    fn full_reads(&self, v: &Volume) -> usize {
+        self.parallelism(v)
+    }
 }
 
 /// Klucz ścieżki względnej: w Windows wielkość liter nie ma znaczenia.
@@ -405,6 +409,28 @@ impl Book {
             c.execute_batch("COMMIT").map_err(e2s)?;
         }
         Ok(updates.len() as u64)
+    }
+
+    /// Same identyfikatory i ostatnie ścieżki dysków (bez liczenia plików, które przy dużej księdze trwa).
+    pub fn disk_mounts(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        let c = self.conn()?;
+        let mut st = c.prepare("SELECT id, mount FROM disks").map_err(e2s)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?)))).map_err(e2s)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(e2s)
+    }
+
+    /// Znacznik zmiany spisu: dysk, czas ostatniego skanu i liczba plików (tylko dla podanych dysków).
+    pub fn stamp(&self, disks: &[String]) -> Result<String, String> {
+        let c = self.conn()?;
+        let mut out = Vec::new();
+        for d in disks {
+            let scan: Option<Option<i64>> = c.query_row("SELECT last_scan FROM disks WHERE id=?1", [d], |r| r.get(0)).optional().map_err(e2s)?;
+            out.push(match scan {
+                None => format!("{d}:?"),
+                Some(t) => format!("{d}:{}:{}", t.unwrap_or(0), c.query_row("SELECT COUNT(*) FROM files WHERE disk=?1", [d], |r| r.get::<_, i64>(0)).map_err(e2s)?),
+            });
+        }
+        Ok(out.join("|"))
     }
 
     pub fn disks(&self) -> Result<Vec<DiskRow>, String> {
@@ -976,8 +1002,10 @@ pub fn scan_disk(book: &Book, vols: &dyn Vols, vol: &Volume, roots: &[PathBuf], 
 
 /// Pełny SHA-256 dla kandydatów na kopie: plików z tym samym rozmiarem i odciskiem co inny plik w księdze, których sumy jeszcze nie ma.
 /// Dotyczy tylko dysków podłączonych teraz (pliki sprawdzamy na żywo: rozmiar i czas muszą zgadzać się z księgą).
-pub fn confirm(book: &Book, vols: &dyn Vols, ctl: &Ctl, emit: &(dyn Fn(&BookEvent) + Sync), workers_hint: usize) -> Result<(u64, u64, Status), String> {
-    let mounts: HashMap<String, PathBuf> = vols.mounts().into_iter().map(|v| (v.id, v.mount)).collect();
+/// Każdy dysk ma własną kolejkę i własne wątki, więc dyski czytają się jednocześnie, a nie jeden po drugim.
+pub fn confirm(book: &Book, vols: &dyn Vols, ctl: &Ctl, emit: &(dyn Fn(&BookEvent) + Sync)) -> Result<(u64, u64, Status), String> {
+    let volumes = vols.mounts();
+    let mounts: HashMap<String, PathBuf> = volumes.iter().map(|v| (v.id.clone(), v.mount.clone())).collect();
     let c = book.conn()?;
     let mut cands: Vec<(String, String, PathBuf, u64, i64)> = Vec::new();
     {
@@ -998,7 +1026,15 @@ pub fn confirm(book: &Book, vols: &dyn Vols, ctl: &Ctl, emit: &(dyn Fn(&BookEven
     drop(c);
     let total = cands.len() as u64;
     let bytes_total: u64 = cands.iter().map(|x| x.3).sum();
-    let next = AtomicUsize::new(0);
+    // Kandydaci są posortowani po dysku: (pierwszy nieprzeczytany, koniec, liczba wątków) dla każdego dysku.
+    let lanes: Vec<(AtomicUsize, usize, usize)> = volumes
+        .iter()
+        .filter(|v| mounts.get(&v.id) == Some(&v.mount)) // ten sam dysk pod dwiema ścieżkami: jedna kolejka
+        .filter_map(|v| {
+            let (a, b) = (cands.partition_point(|c| c.0 < v.id), cands.partition_point(|c| c.0 <= v.id));
+            (a < b).then(|| (AtomicUsize::new(a), b, vols.full_reads(v).clamp(1, 8)))
+        })
+        .collect();
     let stop = AtomicBool::new(false);
     let hashed = AtomicU64::new(0);
     let (tx_ch, rx_ch) = mpsc::sync_channel::<(usize, Result<String, String>)>(64);
@@ -1009,14 +1045,17 @@ pub fn confirm(book: &Book, vols: &dyn Vols, ctl: &Ctl, emit: &(dyn Fn(&BookEven
     let (mut n, mut pending, mut bytes) = (0u64, 0, 0u64);
     let mut last_emit = Instant::now();
     std::thread::scope(|sc| {
-        for _ in 0..workers_hint.clamp(1, 8) {
-            let (tx, cands, next, stop, hashed) = (tx_ch.clone(), &cands, &next, &stop, &hashed);
+        for (next, end) in lanes.iter().flat_map(|(n, e, w)| (0..*w).map(move |_| (n, *e))) {
+            let (tx, cands, stop, hashed) = (tx_ch.clone(), &cands, &stop, &hashed);
             sc.spawn(move || loop {
                 if stop.load(Ordering::SeqCst) {
                     return;
                 }
                 let k = next.fetch_add(1, Ordering::SeqCst);
-                let Some((_, _, path, size, mtime)) = cands.get(k) else { return };
+                if k >= end {
+                    return;
+                }
+                let (_, _, path, size, mtime) = &cands[k];
                 // Plik zmieniony po skanie nie dostaje sumy (księga jest nieaktualna dla tego pliku).
                 let live = fs::metadata(path).map(|m| m.len() == *size && secs(&m) == *mtime).unwrap_or(false);
                 let r = if !live {
@@ -1095,9 +1134,7 @@ pub fn scan_roots(book: &Book, vols: &dyn Vols, roots: &[PathBuf], ctl: &Ctl, op
     }
     if !cancelled {
         let t = Instant::now();
-        // Kandydatów potwierdzamy na wszystkich podłączonych dyskach, z najostrożniejszą liczbą wątków spośród skanowanych.
-        let w = groups.iter().map(|(v, _)| vols.parallelism(v)).min().unwrap_or(1);
-        let (c, b, st) = confirm(book, vols, ctl, emit, w)?;
+        let (c, b, st) = confirm(book, vols, ctl, emit)?;
         sum.confirmed = c;
         sum.confirm_bytes = b;
         sum.confirm_secs = t.elapsed().as_secs_f64();
@@ -1198,7 +1235,8 @@ pub fn guard_files(book: &Book, vols: &dyn Vols, files: &[PathBuf], doomed: &[Pa
                 live.insert(vols.volume_of(&cp).map(|v| v.id).unwrap_or_else(|| "?".into()));
             }
         }
-        if let (Some(q), Some(_)) = (&known_qh, &my_sha) {
+        // Jedna kopia sprawdzona na żywo wystarcza do werdyktu „bezpieczne”: następnych nie czytamy.
+        if let (true, Some(q), Some(_)) = (live.is_empty(), &known_qh, &my_sha) {
             let size = md.as_ref().unwrap().len();
             let mut st = conn.prepare("SELECT f.disk, f.rel, f.disp, f.size, f.mtime, f.sha, d.name FROM files f JOIN disks d ON d.id=f.disk WHERE f.size=?1 AND f.qh=?2").map_err(e2s)?;
             let rows = st
@@ -1219,6 +1257,7 @@ pub fn guard_files(book: &Book, vols: &dyn Vols, files: &[PathBuf], doomed: &[Pa
                         // Pełna suma na żywo (z księgi tylko podpowiedź, że warto sprawdzić).
                         if fresh && same_live(&abs) {
                             live.insert(d);
+                            break;
                         }
                     }
                     // Dysk odłączony: kopia znana tylko z księgi, i to tylko gdy ma potwierdzony pełny SHA-256 równy naszemu.

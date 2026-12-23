@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -100,9 +100,7 @@ fn connected(app: &AppHandle) -> Result<HashMap<String, PathBuf>, String> {
 }
 
 fn stamp_of(app: &AppHandle, disks: &[String]) -> Result<String, String> {
-    let b = book(app)?;
-    let rows = b.disks()?;
-    Ok(disks.iter().map(|d| rows.iter().find(|r| &r.id == d).map(|r| format!("{}:{}:{}", d, r.last_scan.unwrap_or(0), r.files)).unwrap_or_else(|| format!("{d}:?"))).collect::<Vec<_>>().join("|"))
+    book(app)?.stamp(disks)
 }
 
 fn load(app: &AppHandle, disks: &[String], hints: bool) -> Result<(Inventory, Analysis, String), String> {
@@ -118,6 +116,31 @@ fn load(app: &AppHandle, disks: &[String], hints: bool) -> Result<(Inventory, An
     Ok((inv, a, stamp_of(app, disks)?))
 }
 
+/// EXIF wielu zdjęć naraz (4 wątki, bo to krótkie odczyty nagłówków), w kolejności wejścia. Pliki nieczytelne są pomijane.
+fn read_metas<K: Send + Sync + Clone>(jobs: Vec<(PathBuf, K)>, now_s: i64) -> Vec<(crate::geo_core::Meta, K)> {
+    const THREADS: usize = 4;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, crate::geo_core::Meta)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..THREADS)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut v = vec![];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((p, _)) = jobs.get(i) else { return v };
+                        if let Ok(Some(m)) = std::panic::catch_unwind(|| crate::geo_core::read_meta(p, now_s)) {
+                            v.push((i, m));
+                        }
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|(i, m)| (m, jobs[i].1.clone())).collect()
+}
+
 /// Folder bez podpowiedzi z nazwy dostaje „collect”, gdy jego zawartość wygląda na zbiorczą (EXIF z próbki do 60 zdjęć na folder, dyski podłączone teraz).
 fn content_hints(inv: &Inventory, mounts: &HashMap<String, PathBuf>, a: &mut Analysis) {
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -126,18 +149,19 @@ fn content_hints(inv: &Inventory, mounts: &HashMap<String, PathBuf>, a: &mut Ana
         by_dir.entry((f.disk.clone(), f.key().dir())).or_default().push(f);
     }
     let empty: HashSet<(String, String)> = a.dir_stats.iter().filter(|d| d.hint.is_empty()).map(|d| (d.disk.clone(), d.dir.clone())).collect();
+    let mut jobs: Vec<(PathBuf, (String, String))> = vec![];
     let mut metas = vec![];
     let mut dir_of: HashMap<String, (String, String)> = HashMap::new();
     for (k, mut files) in by_dir.into_iter().filter(|(k, _)| empty.contains(k)) {
         let Some(m) = mounts.get(&k.0) else { continue };
         files.sort_by(|x, y| x.rel.cmp(&y.rel));
         for f in core::sample_even(&files, 60) {
-            let p = core::abs(m, &f.rel);
-            if let Ok(Some(meta)) = std::panic::catch_unwind(|| crate::geo_core::read_meta(&p, now_s)) {
-                dir_of.insert(meta.dir.clone(), k.clone());
-                metas.push(meta);
-            }
+            jobs.push((core::abs(m, &f.rel), k.clone()));
         }
+    }
+    for (meta, k) in read_metas(jobs, now_s) {
+        dir_of.insert(meta.dir.clone(), k);
+        metas.push(meta);
     }
     let nearest = |x: f64, y: f64| crate::places::nearest(x, y).map(|p| p.0.to_string());
     let is_place = |w: &str| crate::places::is_place_word(w);
@@ -190,9 +214,12 @@ pub struct View {
     pub busy: bool,
 }
 
+fn plan_stale(w: &Wizard) -> bool {
+    w.plan.as_ref().map_or(false, |p| p.dec_rev != w.dec_rev || p.an_rev != w.an_rev)
+}
+
 fn view(app: &AppHandle, w: &Wizard) -> View {
     let analysis_stale = stamp_of(app, &w.disks).map_or(false, |s| s != w.stamp) && w.analysis.is_some();
-    let plan_stale = w.plan.as_ref().map_or(false, |p| p.dec_rev != w.dec_rev || p.an_rev != w.an_rev);
     let dry_stale = match (&w.dry, &w.plan) {
         (Some((v, _)), Some(p)) => *v != p.plan.version,
         (Some(_), None) => true,
@@ -203,7 +230,7 @@ fn view(app: &AppHandle, w: &Wizard) -> View {
         disks: w.disks.clone(),
         analysis: w.analysis.clone(),
         decisions: w.decisions.clone(),
-        stale: Stale { analysis: analysis_stale, plan: plan_stale, dry: dry_stale },
+        stale: Stale { analysis: analysis_stale, plan: plan_stale(w), dry: dry_stale },
         plan: w.plan.as_ref().map(|b| PlanView {
             version: b.plan.version,
             moves: b.plan.moves(),
@@ -532,15 +559,16 @@ fn layout_cached(app: &AppHandle, mounts: &HashMap<String, PathBuf>, need_trips:
 /// Foldery wyjazdów dla zdjęć z folderów „zbierz”: EXIF (GPS i data) czytany z dysków podłączonych teraz, grupowanie jak w Katalogach zdjęć.
 fn trip_folders(inv: &Inventory, dec: &Decisions, mounts: &HashMap<String, PathBuf>) -> HashMap<core::Key, String> {
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut jobs = vec![];
     let mut metas = vec![];
     let mut by_path: HashMap<String, core::Key> = HashMap::new();
     for f in inv.files.iter().filter(|f| Inventory::countable(f) && dec.role(&f.key()) == Role::Collect) {
         let Some(m) = mounts.get(&f.disk) else { continue };
-        let p = core::abs(m, &f.rel);
-        if let Ok(Some(meta)) = std::panic::catch_unwind(|| crate::geo_core::read_meta(&p, now_s)) {
-            by_path.insert(meta.path.clone(), f.key());
-            metas.push(meta);
-        }
+        jobs.push((core::abs(m, &f.rel), f.key()));
+    }
+    for (meta, k) in read_metas(jobs, now_s) {
+        by_path.insert(meta.path.clone(), k);
+        metas.push(meta);
     }
     let nearest = |a: f64, b: f64| crate::places::nearest(a, b).map(|p| p.0.to_string());
     let is_place = |w: &str| crate::places::is_place_word(w);
@@ -619,7 +647,8 @@ pub async fn pelny_steps(app: AppHandle, kind: Option<String>, offset: Option<us
     .map_err(|e| e.to_string())?
 }
 
-/// Próba na sucho: tylko odczyt. Sprawdza dyski, każdy krok na żywo, kopie (pełny SHA-256) i miejsce.
+/// Próba na sucho: tylko odczyt. Sprawdza dyski, każdy krok na żywo, kopie (są, rozmiar i czas jak przy analizie, nie dowiązania ani zaślepki) i miejsce.
+/// Pełnego SHA-256 kopii tu nie liczymy: robi to wykonanie tuż przed KAŻDYM krokiem, a tutaj oznaczałoby godziny czytania tych samych plików.
 #[tauri::command]
 pub async fn pelny_dry_run(app: AppHandle) -> Result<View, String> {
     if BUSY.swap(true, Ordering::SeqCst) {
@@ -636,7 +665,7 @@ pub async fn pelny_dry_run(app: AppHandle) -> Result<View, String> {
             let free: HashMap<String, u64> = mounts.iter().filter_map(|(id, m)| sys::space(m).map(|s| (id.clone(), s.1))).collect();
             let conn: HashSet<String> = mounts.keys().cloned().collect();
             let live = FsLive { mounts, free, cloud: Box::new(|md| crate::geo::cloud_only(md)) };
-            let rep = core::dry_run(&inv, &plan, &conn, &live, &ctl(), true);
+            let rep = core::dry_run(&inv, &plan, &conn, &live, &ctl(), false);
             if ctl().get() == 2 {
                 return Err("Próba na sucho przerwana".to_string());
             }
@@ -740,6 +769,18 @@ fn journal_path(app: &AppHandle, batch: &str) -> Result<PathBuf, String> {
     Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("pelny").join(format!("dziennik-{batch}.jsonl")))
 }
 
+/// Stan dziennika dla widoków: interfejs pyta co sekundę, więc trzymamy go w pamięci i dociągamy tylko nowe wiersze.
+fn with_journal<R>(path: &Path, f: impl FnOnce(&core::JournalState) -> R) -> R {
+    static LOG: Mutex<Option<(PathBuf, core::Follow)>> = Mutex::new(None);
+    let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().map_or(true, |(p, _)| p != path) {
+        *g = Some((path.to_path_buf(), core::Follow::default()));
+    }
+    let (p, log) = g.as_mut().unwrap();
+    core::Journal::new(p).catch_up(log);
+    f(&log.st)
+}
+
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupView {
@@ -761,12 +802,11 @@ pub struct BackupView {
 
 fn backup_view(app: &AppHandle) -> Result<BackupView, String> {
     let (plan, batch, can, why) = with(app, |w| {
-        let v = view(app, w);
         let why = match (&w.plan, &w.dry) {
             (None, _) => Some("Najpierw zbuduj plan (etap 4).".to_string()),
             (_, None) => Some("Najpierw zrób próbę na sucho (etap 4).".to_string()),
             (Some(b), Some((ver, d))) => {
-                if v.stale.plan || *ver != b.plan.version {
+                if plan_stale(w) || *ver != b.plan.version {
                     Some("Plan lub decyzje zmieniły się po próbie na sucho. Zbuduj plan i zrób próbę ponownie.".to_string())
                 } else if !b.violations.is_empty() || !d.can_run {
                     Some("Plan nie przeszedł próby na sucho. Popraw decyzje.".to_string())
@@ -781,12 +821,15 @@ fn backup_view(app: &AppHandle) -> Result<BackupView, String> {
     let (running, paused, progress, outcome) = bk(|b| (b.running, b.paused, b.progress.clone(), b.outcome.clone()));
     let (mut ready, mut files, mut done, mut skipped, mut halted) = (false, 0, 0, 0, None);
     if let (Some(p), Some(bt)) = (&plan, &batch) {
-        let st = core::Journal::new(&journal_path(app, bt)?).state();
-        ready = exec::backup_ready(&st, p) && st.plan.as_ref().map_or(false, |sp| sp.version == p.version);
         files = p.backup.files.len();
-        done = st.backup.values().filter(|s| **s == core::BackupState::Done).count();
-        skipped = st.backup.values().filter(|s| matches!(s, core::BackupState::Skip(_))).count();
-        halted = st.halted;
+        (ready, done, skipped, halted) = with_journal(&journal_path(app, bt)?, |st| {
+            (
+                exec::backup_ready(st, p) && st.plan.as_ref().map_or(false, |sp| sp.version == p.version),
+                st.backup.values().filter(|s| **s == core::BackupState::Done).count(),
+                st.backup.values().filter(|s| matches!(s, core::BackupState::Skip(_))).count(),
+                st.halted.clone(),
+            )
+        });
     } else if let Some(p) = &plan {
         files = p.backup.files.len();
         ready = p.backup.mode == BackupMode::Index || p.backup.files.is_empty();
@@ -988,21 +1031,25 @@ fn exec_view(app: &AppHandle) -> Result<ExecView, String> {
     };
     v.total = p.steps.len();
     if ver == p.version {
-        let st = core::Journal::new(&journal_path(app, &bt)?).state();
-        v.done = st.steps.values().filter(|s| **s == core::StepState::Done).count();
-        v.undone = st.steps.values().filter(|s| **s == core::StepState::Undone).count();
         let mut reasons: HashMap<String, usize> = HashMap::new();
-        for s in st.steps.values() {
-            if let core::StepState::Skip(r) = s {
-                *reasons.entry(r.clone()).or_default() += 1;
-                v.skipped += 1;
+        with_journal(&journal_path(app, &bt)?, |st| {
+            for s in st.steps.values() {
+                match s {
+                    core::StepState::Done => v.done += 1,
+                    core::StepState::Undone => v.undone += 1,
+                    core::StepState::Skip(r) => {
+                        *reasons.entry(r.clone()).or_default() += 1;
+                        v.skipped += 1;
+                    }
+                    _ => {}
+                }
             }
-        }
+            v.finished = st.finished;
+        });
         v.library_skipped = reasons.iter().filter(|(k, _)| k.contains("bibliotece")).map(|(_, n)| *n).sum();
         let mut rs: Vec<(String, usize)> = reasons.into_iter().collect();
         rs.sort_by(|a, b| b.1.cmp(&a.1));
         v.skip_reasons = rs;
-        v.finished = st.finished;
         if let Some(ExecOutcome::Decision { step, what, detail }) = &outcome {
             v.decision = Some(PendingDecision { step: *step, what: what.clone(), detail: detail.clone() });
         }
@@ -1125,7 +1172,12 @@ pub async fn pelny_verify(app: AppHandle) -> Result<ExecView, String> {
         })?;
         let live = FsLive { mounts, free: HashMap::new(), cloud: Box::new(|md| crate::geo::cloud_only(md)) };
         ectl().set(0);
-        let rep = exec::verify_run(&plan, &batch, &live, &core::Journal::new(&journal_path(&app, &batch)?), &ectl());
+        let progress = |p: &ExecProgress| ex(|e| e.progress = Some(p.clone()));
+        let rep = exec::verify_run_with(&plan, &batch, &live, &core::Journal::new(&journal_path(&app, &batch)?), &ectl(), &progress);
+        ex(|e| e.progress = None);
+        if ectl().get() == 2 {
+            return Err("Sprawdzanie przerwane. Nic nie zostało zmienione, możesz zacząć je od nowa.".to_string());
+        }
         ex(|e| e.verify = Some(rep));
         exec_view(&app)
     })

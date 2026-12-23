@@ -308,6 +308,36 @@ fn is_inside(child: &Path, parent: &Path) -> bool {
     c.starts_with(&p)
 }
 
+/// Liczy sumy drzew tak, że każdy dysk (`lane`) czyta własny wątek: katalogi z dwóch dysków czytają się jednocześnie, a z jednego po kolei
+/// (kilka długich odczytów naraz spowalnia dysk talerzowy). Wyniki w kolejności wejścia. `progress(numer katalogu, przeczytane bajty)`.
+fn hash_trees(dirs: &[(PathBuf, &Path)], ctl: &Ctl, cache: Option<&HashCache>, mut progress: impl FnMut(usize, u64)) -> Vec<Result<String, String>> {
+    let mut lanes: std::collections::BTreeMap<&Path, Vec<usize>> = Default::default();
+    for (i, (lane, _)) in dirs.iter().enumerate() {
+        lanes.entry(lane).or_default().push(i);
+    }
+    let mut out: Vec<Result<String, String>> = dirs.iter().map(|_| Err("nie policzono sumy".into())).collect();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<u64, Result<String, String>>)>();
+    std::thread::scope(|sc| {
+        for mine in lanes.values() {
+            let tx = tx.clone();
+            sc.spawn(move || {
+                for &i in mine {
+                    let r = tree_hash_with(dirs[i].1, ctl, |n| drop(tx.send((i, Ok(n)))), cache);
+                    let _ = tx.send((i, Err(r)));
+                }
+            });
+        }
+        drop(tx);
+        for (i, m) in rx {
+            match m {
+                Ok(n) => progress(i, n),
+                Err(r) => out[i] = r,
+            }
+        }
+    });
+    out
+}
+
 /// Ścieżka w postaci porównywalnej: istniejąca część jest kanonizowana (na Windows także rozwija skróty 8.3 i dodaje prefiks \\?\),
 /// a część, która jeszcze nie istnieje (np. nowy folder docelowy), jest doklejana do kanonicznego najbliższego istniejącego rodzica.
 /// Bez tego folder docelowy wewnątrz źródła nie byłby rozpoznany. Na Windows porównanie ignoruje wielkość liter.
@@ -396,11 +426,14 @@ pub fn preflight(env: &dyn Env, ops: &[Op], opt: &Options) -> (Vec<Check>, Optio
     let mut checks = Vec::new();
     let mut err = |t: &str, x: String| checks.push(Check { level: "err".into(), title: t.into(), text: x });
     let mut need = 0u64;
+    let mut move_need = 0u64;
     let any_move = ops.iter().any(|o| o.action == Action::Move);
+    // Ścieżki kanonizujemy raz (to zapytania do dysku, a niżej porównujemy każdą parę).
+    let paths: Vec<(PathBuf, PathBuf)> = ops.iter().map(|o| (norm(Path::new(&o.source)), norm(Path::new(&o.keeper)))).collect();
     if ops.is_empty() {
         err("Pusta lista", "Nie wskazano żadnych katalogów.".into());
     }
-    for o in ops {
+    for (o, (ns, nk)) in ops.iter().zip(&paths) {
         let (s, k) = (Path::new(&o.source), Path::new(&o.keeper));
         if !s.is_dir() {
             err("Brak katalogu", format!("Katalog nie istnieje albo jest niedostępny: {}", s.display()));
@@ -410,7 +443,7 @@ pub fn preflight(env: &dyn Env, ops: &[Op], opt: &Options) -> (Vec<Check>, Optio
             err("Brak kopii, która zostaje", format!("Nie ma katalogu, który miał zostać: {}", k.display()));
             continue;
         }
-        if norm(s) == norm(k) || is_inside(s, k) || is_inside(k, s) {
+        if ns.starts_with(nk) || nk.starts_with(ns) {
             err("Zagnieżdżone katalogi", format!("„{}” i „{}” nie są osobnymi kopiami.", s.display(), k.display()));
         }
         if env.is_locked(s) {
@@ -419,17 +452,21 @@ pub fn preflight(env: &dyn Env, ops: &[Op], opt: &Options) -> (Vec<Check>, Optio
         if o.action == Action::Trash && env.drive_kind(s) != DriveKind::Fixed {
             err("Brak Kosza", format!("Dysk {} nie ma Kosza Windows, więc „do Kosza” skasowałoby pliki od razu.", volume_root(s).display()));
         }
-        if o.action == Action::Delete && opt.confirm.as_deref().map(|c| c.trim().to_uppercase()) != Some("USUŃ".into()) {
+        if o.action == Action::Delete && !matches!(opt.confirm.as_deref().map(|c| c.trim().to_uppercase()).as_deref(), Some("USUŃ" | "USUN")) {
             err("Brak potwierdzenia", "Trwałe usunięcie wymaga wpisania słowa USUŃ.".into());
         }
-        match dir_size(s) {
-            Ok((sz, _)) => need += sz,
-            Err(e) => err("Nie mogę odczytać", format!("{}: {e}", s.display())),
-        }
-        if let Ok(t) = walk_tree(s) {
-            if let Some(x) = t.odd.first() {
-                err("Dowiązania w katalogu", format!("„{}” zawiera element, którego nie przenosimy bezpiecznie (dowiązanie lub plik specjalny): {}", s.display(), x.display()));
+        match walk_tree(s) {
+            Ok(t) => {
+                let sz: u64 = t.files.iter().map(|f| f.size).sum();
+                need += sz;
+                if o.action == Action::Move {
+                    move_need += sz;
+                }
+                if let Some(x) = t.odd.first() {
+                    err("Dowiązania w katalogu", format!("„{}” zawiera element, którego nie przenosimy bezpiecznie (dowiązanie lub plik specjalny): {}", s.display(), x.display()));
+                }
             }
+            Err(e) => err("Nie mogę odczytać", format!("{}: {e}", s.display())),
         }
         if o.action != Action::Move {
             if let Ok(t) = walk_tree(k) {
@@ -442,19 +479,20 @@ pub fn preflight(env: &dyn Env, ops: &[Op], opt: &Options) -> (Vec<Check>, Optio
     // Żaden katalog nie może być jednocześnie usuwany i potrzebny jako kopia, która zostaje (także pośrednio), ani wystąpić dwa razy.
     for (i, a) in ops.iter().enumerate() {
         for (j, b) in ops.iter().enumerate() {
-            let (sa, kb) = (Path::new(&a.source), Path::new(&b.keeper));
-            if is_inside(sa, kb) || is_inside(kb, sa) {
-                err("Kopia, która zostaje, jest usuwana", format!("„{}” jest zaznaczony do zwolnienia, a „{}” ma zostać jako jego kopia.", sa.display(), kb.display()));
+            let (sa, sb, kb) = (&paths[i].0, &paths[j].0, &paths[j].1);
+            if sa.starts_with(kb) || kb.starts_with(sa) {
+                err("Kopia, która zostaje, jest usuwana", format!("„{}” jest zaznaczony do zwolnienia, a „{}” ma zostać jako jego kopia.", a.source, b.keeper));
             }
-            if i < j && (norm(sa) == norm(Path::new(&b.source)) || is_inside(sa, Path::new(&b.source)) || is_inside(Path::new(&b.source), sa)) {
-                err("Powtórzony katalog", format!("Katalog „{}” jest na liście więcej niż raz albo zawiera inny z listy.", sa.display()));
+            if i < j && (sa.starts_with(sb) || sb.starts_with(sa)) {
+                err("Powtórzony katalog", format!("Katalog „{}” jest na liście więcej niż raz albo zawiera inny z listy.", a.source));
             }
         }
     }
     if let Some(d) = &opt.dest_dir {
         if any_move {
-            for o in ops {
-                if is_inside(Path::new(d), Path::new(&o.source)) {
+            let nd = norm(Path::new(d));
+            for (o, (ns, _)) in ops.iter().zip(&paths) {
+                if nd.starts_with(ns) {
                     err("Cel wewnątrz źródła", format!("Folder docelowy leży wewnątrz „{}”.", o.source));
                 }
             }
@@ -466,7 +504,6 @@ pub fn preflight(env: &dyn Env, ops: &[Op], opt: &Options) -> (Vec<Check>, Optio
             None => err("Brak miejsca docelowego", "Wskaż folder, do którego przenieść katalogi.".into()),
             Some(d) => {
                 let dest = Path::new(d);
-                let move_need: u64 = ops.iter().filter(|o| o.action == Action::Move).filter_map(|o| dir_size(Path::new(&o.source)).ok()).map(|x| x.0).sum();
                 let probe = dest.ancestors().find(|a| a.is_dir()).map(|p| p.to_path_buf());
                 match probe {
                     None => err("Miejsce docelowe niedostępne", format!("Nie znaleziono dysku dla {d}")),
@@ -768,14 +805,12 @@ fn one(env: &dyn Env, ctl: &Ctl, o: &Op, opt: &Options, leaf: &str, p: &mut Prog
     p.ev.phase = "verify".into();
     // Stan źródła przed porównaniem: porównanie dużego katalogu trwa minuty, a plik dodany lub zmieniony w tym czasie nie może zniknąć razem z resztą.
     let before: Vec<(PathBuf, u64, i64)> = files.iter().map(|f| (f.rel.clone(), f.size, f.modified)).collect();
-    let a = tree_hash(src, ctl, |n| {
+    let mut sums = hash_trees(&[(volume_root(src), src), (volume_root(keeper), keeper)], ctl, None, |_, n| {
         p.ev.verified += n / 2;
         p.push(false)
-    })?;
-    let b = tree_hash(keeper, ctl, |n| {
-        p.ev.verified += n / 2;
-        p.push(false)
-    })?;
+    })
+    .into_iter();
+    let (a, b) = (sums.next().unwrap()?, sums.next().unwrap()?);
     if a != b {
         res.status = "failed".into();
         res.message = "zawartość różni się od kopii, która zostaje, więc nic nie usunięto".into();
@@ -1289,28 +1324,23 @@ pub fn scan_duplicates_feed(roots: &[PathBuf], ctl: &Ctl, emit: &dyn Fn(&ScanEve
     ev.phase = "hash".into();
     ev.total = total;
     emit(&ev);
-    let mut done = 0u64;
+    let mut last = 0u64;
     let mut emitted: Vec<(String, Vec<PathBuf>)> = Vec::new();
     let mut emitted_ix = NestIndex::default();
     let mut out: Vec<ScanGroup> = Vec::new();
     for (sig, g) in &cands {
         let mut confirmed: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
-        for &i in g {
-            ev.current = infos[i].path.display().to_string();
-            let mut last = ev.done;
-            let h = match tree_hash_with(
-                &infos[i].path,
-                ctl,
-                |n| {
-                    done += n;
-                    ev.done = done;
-                    if done - last > 64 << 20 {
-                        last = done;
-                        emit(&ev);
-                    }
-                },
-                cache,
-            ) {
+        let dirs: Vec<(PathBuf, &Path)> = g.iter().map(|&i| (volume_root(&infos[i].path), infos[i].path.as_path())).collect();
+        let sums = hash_trees(&dirs, ctl, cache, |n, b| {
+            ev.done += b;
+            if ev.done - last > 64 << 20 {
+                last = ev.done;
+                ev.current = dirs[n].1.display().to_string();
+                emit(&ev);
+            }
+        });
+        for (&i, sum) in g.iter().zip(sums) {
+            let h = match sum {
                 Ok(h) => h,
                 Err(e) if e == "przerwano" => return Err(e),
                 Err(_) => {
@@ -1647,7 +1677,7 @@ mod tests {
         let env = T::new(DriveKind::Fixed);
         let op = |s: &Path, act| Op { source: s.display().to_string(), keeper: k.display().to_string(), action: act };
         let mut o = opts(Some(&d), After::Trash, false);
-        o.confirm = Some("USUŃ".into());
+        o.confirm = Some("usun".into());
         let rep = run(&env, &Ctl::default(), &[op(&a, Action::Move), op(&b, Action::Trash), op(&c, Action::Delete)], &o).unwrap();
         assert!(rep.results.iter().all(|x| x.status == "done"), "{:?}", rep.results);
         assert!(k.exists(), "kopia, która zostaje, jest nietknięta");
@@ -2061,5 +2091,25 @@ mod tests {
         assert!(!h.is_finished(), "wstrzymany skan stoi");
         ctl.set(0);
         assert_eq!(h.join().unwrap().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn trees_from_two_disks_keep_order_and_match_single_hashing() {
+        let r = tmp("tory");
+        let dirs: Vec<PathBuf> = (0..5).map(|i| r.join(format!("k{i}"))).collect();
+        for (i, d) in dirs.iter().enumerate() {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("a.jpg"), vec![i as u8; 5000]).unwrap();
+        }
+        let ctl = Ctl::default();
+        let jobs: Vec<(PathBuf, &Path)> = dirs.iter().enumerate().map(|(i, d)| (PathBuf::from(if i % 2 == 0 { "D" } else { "E" }), d.as_path())).collect();
+        let mut bytes = [0u64; 5];
+        let out = hash_trees(&jobs, &ctl, None, |i, n| bytes[i] += n);
+        for (d, o) in dirs.iter().zip(&out) {
+            assert_eq!(o.as_ref().unwrap(), &tree_hash_with(d, &ctl, |_| {}, None).unwrap());
+        }
+        assert!(bytes.iter().all(|b| *b >= 5000), "{bytes:?}");
+        ctl.set(2);
+        assert!(hash_trees(&jobs, &ctl, None, |_, _| {}).iter().all(|o| o.is_err()));
     }
 }

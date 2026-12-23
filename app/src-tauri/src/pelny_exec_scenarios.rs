@@ -701,3 +701,63 @@ fn audit_crash_everywhere_with_skips_resumes_to_the_same_result() {
         assert_eq!(live_set(&w), reference, "ten sam wynik po awarii w punkcie {crash_at}");
     }
 }
+
+/// Stan dociągany przyrostowo po KAŻDYM wpisie jest taki sam jak czytany od zera, a naprawa urwanego wiersza nie gubi następnego wpisu.
+#[test]
+fn journal_followed_step_by_step_equals_a_full_read() {
+    let w = world("fol");
+    let (_, plan, j) = prepared(&w);
+    run_ok(&w, &plan, &j);
+    let full = fs::read(&j.path).unwrap();
+    let j2 = Journal::new(&w.base.join("kopia.jsonl"));
+    let mut f = Follow::default();
+    let mut cut = 0;
+    while cut < full.len() {
+        // Porcje po 997 bajtów tną wiersze w środku.
+        cut = (cut + 997).min(full.len());
+        fs::write(&j2.path, &full[..cut]).unwrap();
+        j2.catch_up(&mut f);
+    }
+    assert_eq!(format!("{:?}", sorted(&f.st)), format!("{:?}", sorted(&j.state())));
+    fs::write(&j2.path, [&full[..], b"{\"step\":{\"i\":2,\"st"].concat()).unwrap();
+    j2.mend();
+    j2.append(&Rec::Step { i: 0, st: StepState::Undone, at: 9 }).unwrap();
+    j2.catch_up(&mut f);
+    assert_eq!(f.st.steps[&0], StepState::Undone);
+    assert_eq!(j2.state().steps[&0], StepState::Undone);
+}
+
+fn sorted(s: &JournalState) -> (Vec<String>, Vec<String>, bool, bool, Option<u32>) {
+    let mut a: Vec<String> = s.steps.iter().map(|x| format!("{x:?}")).collect();
+    let mut b: Vec<String> = s.backup.iter().map(|x| format!("{x:?}")).collect();
+    a.sort();
+    b.sort();
+    (a, b, s.backup_verified, s.finished, s.plan.as_ref().map(|p| p.version as u32))
+}
+
+/// Kopia, która miała zostać, a zmieniła się po analizie: próba na sucho mówi o tym od razu, bez czytania całej zawartości.
+#[test]
+fn dry_run_notices_a_kept_copy_changed_since_the_analysis() {
+    let w = world("wchg");
+    let inv = w.inventory();
+    let plan = build_plan(&inv, &decisions(&w), 1);
+    let clean = dry_run(&inv, &plan, &w.connected(), &w.live(), &Ctl::default(), false);
+    let wit = plan.steps.iter().find_map(|s| s.wit.clone()).expect("plan ma duplikat");
+    let users = plan.steps.iter().filter(|s| s.wit.as_ref() == Some(&wit)).count() as u64;
+    fs::write(abs(&w.mounts[&wit.disk], &wit.rel), b"inna tresc i dlugosc").unwrap();
+    let r = dry_run(&inv, &plan, &w.connected(), &w.live(), &Ctl::default(), false);
+    assert_eq!(r.ok, clean.ok - users, "{:?}", r.steps);
+}
+
+#[test]
+fn verification_reports_progress_and_can_be_cancelled() {
+    let w = world("vprog");
+    let (_, plan, j) = prepared(&w);
+    run_ok(&w, &plan, &j);
+    let seen = Cell::new(0);
+    let v = verify_run_with(&plan, "B1", &w.live(), &j, &Ctl::default(), &|_| seen.set(seen.get() + 1));
+    assert_eq!((v.ok, v.checked, seen.get()), (plan.steps.len() as u64, plan.steps.len() as u64, plan.steps.len()));
+    let ctl = Ctl::default();
+    ctl.set(2);
+    assert_eq!(verify_run_with(&plan, "B1", &w.live(), &j, &ctl, &noprog).checked, 0);
+}
