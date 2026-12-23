@@ -431,7 +431,7 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
 
   /* ---------- widoki ---------- */
   const hasErr = !!plan?.checks.some((c) => c.level === 'err') || plan?.space?.level === 'err'
-  const needWord = anyDelete && word.trim().toUpperCase() !== 'USUŃ'
+  const needWord = anyDelete && !['USUŃ', 'USUN'].includes(word.trim().toUpperCase())
   const stepper = (
     <div className="stepper">{STEPS.map((t, i) => <span key={t} className={i + 1 === step ? 'on' : i + 1 < step ? 'done' : ''}><b>{i + 1 < step ? '✓' : i + 1}</b>{t}</span>)}</div>
   )
@@ -731,11 +731,11 @@ export function DiskCleanup({ locked, say, onChanged, onBusy }: {
         <div className="sec"><h3>Tryb próbny (symulacja)</h3><p className="muted" style={{ margin: '0 0 10px' }}>Przechodzi przez cały plan bez kopiowania i bez usuwania. Wynik trafia do dziennika. Przycisk „Uruchom tryb próbny” jest na dolnym pasku, który zawsze widać.</p>
           <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>{dry.busy && <span className="muted">Symuluję…</span>}
             {dry.report && <span className="chip ok"><Check size={14} /> Próba zakończona: {dry.report.results.length} katalogów, {fmt(dry.report.results.reduce((n, r) => n + r.files, 0))} plików, {fmtB(dry.report.bytesDone)}, 0 błędów</span>}</div></div>
-        {anyDelete && <div className="sec" style={{ borderColor: 'var(--err)' }}><h3 style={{ color: 'var(--err)' }}>Potwierdź trwałe usunięcie ({nOf('delete')} {nOf('delete') === 1 ? 'katalog' : 'katalogów'})</h3><p className="muted" style={{ margin: '0 0 8px' }}>Trwale zniknie: <span className="mono">{selected.filter((c) => actOf(c.path) === 'delete').slice(0, 5).map((c) => leafOf(c.path)).join(', ')}{nOf('delete') > 5 ? ` i ${nOf('delete') - 5} kolejnych` : ''}</span>. Przed usunięciem FIBO porówna zawartość każdego z nich z kopią, która zostaje (w każdej grupie zostaje co najmniej jedna). Wpisz słowo <b>USUŃ</b>. Tego nie da się cofnąć.</p><input className="dir" aria-label="Słowo potwierdzające usunięcie" style={{ maxWidth: 240 }} type="text" value={word} onChange={(e) => setWord(e.target.value)} placeholder="USUŃ" /></div>}
+        {anyDelete && <div className="sec" style={{ borderColor: 'var(--err)' }}><h3 style={{ color: 'var(--err)' }}>Potwierdź trwałe usunięcie ({nOf('delete')} {nOf('delete') === 1 ? 'katalog' : 'katalogów'})</h3><p className="muted" style={{ margin: '0 0 8px' }}>Trwale zniknie: <span className="mono">{selected.filter((c) => actOf(c.path) === 'delete').slice(0, 5).map((c) => leafOf(c.path)).join(', ')}{nOf('delete') > 5 ? ` i ${nOf('delete') - 5} kolejnych` : ''}</span>. Przed usunięciem FIBO porówna zawartość każdego z nich z kopią, która zostaje (w każdej grupie zostaje co najmniej jedna). Wpisz słowo <b>USUŃ</b> (może być bez ogonka: USUN). Tego nie da się cofnąć.</p><input className="dir" aria-label="Słowo potwierdzające usunięcie" style={{ maxWidth: 240 }} type="text" value={word} onChange={(e) => setWord(e.target.value)} placeholder="USUŃ" /></div>}
         <div className="dock glass"><div className="row" style={{ justifyContent: 'flex-end' }}>
           <button onClick={() => setStep(3)}>← Wstecz</button>
           <button className="tonal" title="Symuluje plan bez zmian na dyskach." disabled={dry.busy || hasErr} onClick={runDry}>{dry.busy ? 'Symuluję…' : 'Uruchom tryb próbny'}</button>
-          <button className="hook" disabled={hasErr || needWord || !plan} onClick={start}>{anyDelete ? `Wykonaj plan (w tym trwałe usunięcie: ${nOf('delete')})` : anyMove && !anyTrash ? 'Rozpocznij przenoszenie z weryfikacją' : !anyMove ? 'Przenieś do Kosza' : 'Wykonaj plan'}</button>
+          <button className={anyDelete ? 'danger' : 'hook'} disabled={hasErr || needWord || !plan} onClick={start}>{anyDelete ? `Wykonaj plan (w tym trwałe usunięcie: ${nOf('delete')})` : anyMove && !anyTrash ? 'Rozpocznij przenoszenie z weryfikacją' : !anyMove ? 'Przenieś do Kosza' : 'Wykonaj plan'}</button>
         </div></div>
       </>
     )

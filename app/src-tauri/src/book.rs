@@ -149,10 +149,18 @@ impl Vols for SysVols {
             _ => 2,
         }
     }
+
+    fn full_reads(&self, v: &Volume) -> usize {
+        if sys::spinning(&v.mount) {
+            1
+        } else {
+            self.parallelism(v)
+        }
+    }
 }
 
 pub(crate) fn vols_for(book: &Book) -> SysVols {
-    SysVols::new(book.disks().unwrap_or_default().into_iter().map(|d| (d.id, PathBuf::from(d.mount))).collect())
+    SysVols::new(book.disk_mounts().unwrap_or_default())
 }
 
 /* ===== Odcisk podobieństwa zdjęcia ===== */

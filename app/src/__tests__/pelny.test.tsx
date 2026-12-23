@@ -16,6 +16,7 @@ const baseBackup = { running: false, paused: false, progress: null, outcome: nul
 let backup: any = { ...baseBackup }
 const baseExec = { running: false, paused: false, progress: null, outcome: null, canStart: true, whyNot: null, total: 10, done: 0, skipped: 0, undone: 0, finished: false, decision: null, librarySkipped: 0, verify: null, undo: null, skipReasons: [] }
 let exec: any = { ...baseExec }
+let hold: Promise<unknown> | null = null
 const dir = { disk: 'ser:AAAA', dir: 'Telefon/DCIM', files: 100, bytes: 1e9, withCopy: 60, unique: 40, unchecked: 0, cloud: 0, hint: 'collect', role: 'neutral', name: null }
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }))
@@ -45,7 +46,8 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'pelny_exec_state': return exec
       case 'pelny_exec_start': exec = { ...exec, running: true, progress: { phase: 'run', done: 3, total: 10, bytesDone: 0, bytesTotal: 0, current: 'Telefon/DCIM/d.jpg', batch: 0 } }; return exec
       case 'pelny_exec_decide': exec = { ...exec, decision: null, outcome: null }; return exec
-      case 'pelny_verify': exec = { ...exec, verify: { checked: 10, ok: 9, problems: ['„Porzadek/2023-11/a.jpg”: brak żywego egzemplarza o właściwej zawartości'] } }; return exec
+      case 'pelny_verify': if (hold) { exec = { ...exec, progress: { phase: 'verify', done: 3, total: 10, bytesDone: 3e6, bytesTotal: 1e7, current: 'Porzadek/x.jpg', batch: 0 } }; return hold }
+        exec = { ...exec, verify: { checked: 10, ok: 9, problems: ['„Porzadek/2023-11/a.jpg”: brak żywego egzemplarza o właściwej zawartości'] } }; return exec
       case 'pelny_undo': exec = { ...exec, undo: { restored: 10, problems: [] } }; return exec
       case 'pelny_empty_list': return [{ disk: 'ser:AAAA', rel: 'Telefon/DCIM/2019', path: 'E:\\Telefon\\DCIM\\2019' }, { disk: 'ser:AAAA', rel: 'Telefon/Stare', path: 'E:\\Telefon\\Stare' }]
       case 'pelny_empty_clean': return { removed: args.dirs.length, skipped: [] }
@@ -270,6 +272,26 @@ describe('Pełny porządek (etapy 1-4)', () => {
     fireEvent.click(box)
     await waitFor(() => expect(invoked.find((i) => i.cmd === 'pelny_set_options')?.args.options.trips).toBe(true))
     await waitFor(() => expect((screen.getByLabelText('Foldery wyjazdów') as HTMLInputElement).checked).toBe(true))
+  })
+
+  it('etap 7: sprawdzanie pokazuje postęp, blokuje cofanie i da się je przerwać', async () => {
+    let stop!: (e: unknown) => void
+    hold = new Promise((_, no) => { stop = no })
+    exec = { ...baseExec, done: 10, finished: true }
+    view = { ...baseView, stage: 7, disks: ['ser:AAAA'], analysis, plan: { version: 1, moves: 4, dups: 6, notes: [], backupFiles: 1, backupBytes: 1e6, backupMode: 'full', backupDisk: 'ser:BBBB', violations: [] } }
+    const { PelnyPorzadek } = await import('../PelnyPorzadek')
+    render(<PelnyPorzadek say={() => {}} />)
+    const b = await screen.findByRole('button', { name: 'Sprawdź wynik (SHA-256)' })
+    await waitFor(() => expect((b as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(b)
+    await screen.findByText(/Porzadek\/x\.jpg/)
+    expect((screen.getByRole('button', { name: 'Cofnij porządki' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Przerwij sprawdzanie' }))
+    await waitFor(() => expect(invoked.some((i) => i.cmd === 'pelny_exec_control' && i.args.cmd === 'cancel')).toBe(true))
+    stop('Sprawdzanie przerwane.')
+    hold = null
+    await screen.findByText(/Sprawdzanie przerwane/)
+    expect(screen.queryByRole('button', { name: 'Przerwij sprawdzanie' })).toBeNull()
   })
 
   it('etap 7: puste foldery najpierw tylko lista, usuwa dopiero kliknięcie i tylko zaznaczone', async () => {

@@ -459,7 +459,7 @@ export type PelnyPlan = {
   backupMode: 'full' | 'index'; backupDisk: string | null; violations: PelnyViolation[]
 }
 export type PelnyDry = {
-  ok: number; skipped: number; blocked: number; violations: PelnyViolation[]; steps: { i: number; status: string; why: string }[]
+  ok: number; skipped: number; blocked: number; violations: PelnyViolation[]
   space: Record<string, [number, number | null]>; backupBytes: number; sidecars: number; warnings: string[]; canRun: boolean
 }
 export type PelnyView = {

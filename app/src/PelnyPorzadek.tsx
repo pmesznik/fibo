@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { quickSummary, runQuick } from './pelnyQuick'
 import { ProgressPanel } from './ProgressPanel'
+import { pl } from './pl'
 import {
   bookControl, bookDisks, bookScan, bookState, diskopsReportSave,
   pelnyAnalyze, pelnyApplyHints, pelnyDirCopies, pelnyBackupControl, pelnyExecControl, pelnyExecDecide, pelnyExecStart, pelnyExecState, pelnyUndo, pelnyVerify, pelnyBackupStart, pelnyBackupState, pelnyBuild, pelnyCancel, pelnyDirs, pelnyDryRun, pelnyEmptyClean, pelnyEmptyList, pelnyReport, pelnyReset, pelnySetDirs, pelnySetFolderName, pelnyProposals, pelnySetSkip, pelnySetOptions, pelnyStage, pelnyState, pelnySteps,
@@ -14,6 +15,7 @@ import {
  * Wybory zostają przy skakaniu między etapami, a etapy, których podstawa się zmieniła, są oznaczane jako nieaktualne.
  */
 const fmt = (n: number) => Math.round(n).toLocaleString('pl-PL')
+const cnt = (n: number, one: string, few: string, many: string) => `${fmt(n)} ${pl(n, one, few, many)}`
 const size = (n: number) => n >= 1e12 ? `${(n / 1e12).toFixed(2).replace('.', ',')} TB` : n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e11 ? 0 : 1).replace('.', ',')} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1).replace('.', ',')} MB` : `${Math.max(0, Math.round(n / 1e3))} KB`
 const EMPTY_EV: BookEvent = { phase: 'list', disk: '', diskName: '', item: 0, items: 1, done: 0, total: 0, bytesDone: 0, bytesTotal: 0, current: '' }
 const day = (t: number | null) => (t ? new Date(t * 1000).toLocaleDateString('pl-PL') : 'nigdy')
@@ -139,7 +141,6 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   const stage1 = (
     <>
       <div className="head"><div><h1 className="h1">Pełny porządek</h1><p className="sub">Wybierz dyski, które mają wziąć udział. Kopie na dyskach odłączonych nie są ruszane i nie liczą się jako kopie (nie da się ich sprawdzić).</p></div></div>
-      {banner}
       <div className="sec" style={{ borderColor: 'var(--accent)' }}>
         <b>Jedno kliknięcie</b>
         <p className="muted" style={{ margin: '4px 0 8px', fontSize: 13 }}>Program zeskanuje wszystkie podłączone dyski, znajdzie duplikaty i foldery zbiorcze, zaproponuje wyjazdy, wydarzenia i foldery lat i zrobi próbę na sucho. Tylko odczyt i plan: nic nie jest przenoszone, kopiowane ani usuwane, dopóki sam tego nie zatwierdzisz w kolejnych etapach.</p>
@@ -147,6 +148,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
         {quickStep && <span className="muted" role="status" style={{ marginLeft: 10, fontSize: 13 }}>{quickStep}</span>}
         {quickNote && <p role="status" style={{ margin: '8px 0 0' }}>{quickNote}</p>}
       </div>
+      {banner}
       {disks.length === 0 && <div className="sec"><b>Księga dysków jest pusta.</b><p className="muted" style={{ margin: '6px 0 0' }}>Zeskanuj dyski w zakładce „Księga dysków” albo przyciskiem poniżej, gdy dysk jest podłączony.</p></div>}
       <div style={{ display: 'grid', gap: 12 }}>
         {disks.map((d) => (
@@ -158,7 +160,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
               </label>
               <span className={`chip sm ${d.online ? 'ok' : ''}`} style={{ marginLeft: 'auto' }}>{d.online ? `podłączony ${d.nowAt ?? ''}` : 'odłączony'}</span>
             </h3>
-            <div className="muted" style={{ fontSize: 13 }}>{fmt(d.files)} plików · {size(d.bytes)} · ostatni skan: {day(d.lastScan)} {d.lastScan ? (d.complete ? '(cały dysk)' : '(niepełny)') : ''}</div>
+            <div className="muted" style={{ fontSize: 13 }}>{cnt(d.files, 'plik', 'pliki', 'plików')} · {size(d.bytes)} · ostatni skan: {day(d.lastScan)} {d.lastScan ? (d.complete ? '(cały dysk)' : '(niepełny)') : ''}</div>
             <div style={{ margin: '8px 0', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               {!d.lastScan && <span className="chip sm warn">jeszcze nieskanowany</span>}
               {d.lastScan && !d.complete && <span className="chip sm warn">skan niepełny: kopie mogą być niewidoczne</span>}
@@ -166,7 +168,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
               {d.cloud > 0 && <span className="chip sm">{fmt(d.cloud)} tylko w chmurze (nie ruszane)</span>}
               {!d.online && <span className="chip sm">nie weźmie udziału</span>}
             </div>
-            <button className="hook" disabled={!d.online || !!scan || !d.nowAt} title="Czyta ten dysk i zapisuje jego spis. Nie zmienia, nie przenosi i nie usuwa żadnego pliku." onClick={() => startScan(d.nowAt as string, d.name)}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
+            <button className={d.lastScan ? undefined : 'hook'} disabled={!d.online || !!scan || !d.nowAt} title="Czyta ten dysk i zapisuje jego spis. Nie zmienia, nie przenosi i nie usuwa żadnego pliku." onClick={() => startScan(d.nowAt as string, d.name)}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
           </div>
         ))}
       </div>
@@ -246,13 +248,12 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
   const planFresh = p && !view.stale.plan
   const stage4 = (
     <>
-      <div className="head"><div><h1 className="h1">Plan</h1><p className="sub">Plan jest wersjonowany i sprawdzany jako całość: po jego wykonaniu każde zdjęcie musi mieć żywy egzemplarz. Próba na sucho czyta pliki, nic nie zmienia.</p></div></div>
-      {banner}
+      <div className="head"><div><h1 className="h1">Plan</h1><p className="sub">Plan jest wersjonowany i sprawdzany jako całość: po jego wykonaniu każde zdjęcie musi mieć żywy egzemplarz. Próba na sucho sprawdza dyski, pliki i miejsce, nic nie zmienia. Pełną zawartość każdej kopii (SHA-256) program sprawdza przy wykonaniu, tuż przed ruszeniem duplikatu.</p></div></div>
       {p && view.stale.plan && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>Ten plan powstał przed ostatnią zmianą decyzji albo analizy. Zbuduj go ponownie, zanim uwierzysz w liczby poniżej.</div></div>}
       <div className="sec">
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button className="hook" title="Układa listę kroków na papierze i sprawdza ją. Nie rusza żadnych plików." disabled={!!busy} onClick={async () => apply(await run('Buduję plan…', pelnyBuild))}>{p ? 'Zbuduj plan ponownie' : 'Zbuduj plan'}</button>
-          <button title="Czyta pliki i sprawdza, czy każdy krok planu da się wykonać. Niczego nie zmienia." disabled={!!busy || !p} onClick={async () => { const v = await run('Próba na sucho: czytam dyski…', pelnyDryRun); apply(v) }}>Próba na sucho</button>
+          <button className={planFresh ? undefined : 'hook'} title="Układa listę kroków na papierze i sprawdza ją. Nie rusza żadnych plików." disabled={!!busy} onClick={async () => apply(await run('Buduję plan…', pelnyBuild))}>{p ? 'Zbuduj plan ponownie' : 'Zbuduj plan'}</button>
+          <button className={planFresh && (!dry || view.stale.dry) ? 'hook' : undefined} title="Sprawdza na dyskach, czy każdy krok planu da się wykonać. Niczego nie zmienia." disabled={!!busy || !p} onClick={async () => { const v = await run('Próba na sucho: czytam dyski…', pelnyDryRun); apply(v) }}>Próba na sucho</button>
           {busy.startsWith('Próba') && <button className="danger" onClick={() => pelnyCancel()}>Przerwij</button>}
           {busy && busy !== 'stage' && busy !== 'opt' && <span className="muted" role="status">{busy}</span>}
         </div>
@@ -281,7 +282,7 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
           {Object.entries(dry.space).map(([disk, [need, free]]) => <div key={disk} className="muted" style={{ fontSize: 13 }}>Miejsce na {names(disk)}: potrzeba {size(need)} (z zapasem 5%), wolne {free == null ? 'nieznane' : size(free)}</div>)}
           {dry.warnings.map((w, i) => <div key={i} className="muted" style={{ fontSize: 13 }}>Uwaga: {w}</div>)}
           {dry.violations.length > 0 && <ul style={{ margin: '8px 0 0', paddingLeft: 20 }}>{dry.violations.slice(0, 12).map((v, i) => <li key={i}>{v.message}</li>)}</ul>}
-          <p style={{ margin: '8px 0 0' }}><b>{dry.canRun ? 'Plan przeszedł próbę. Po dodaniu wykonania będzie można go uruchomić.' : 'Plan nie przeszedł próby: popraw decyzje i zbuduj go ponownie.'}</b></p>
+          <p style={{ margin: '8px 0 0' }}><b>{dry.canRun ? 'Plan przeszedł próbę. Następny krok: kopia zapasowa (etap 5).' : 'Plan nie przeszedł próby: popraw decyzje i zbuduj go ponownie.'}</b></p>
         </div>
       )}
       {p && view.decisions.trips && <Proposals view={view} busy={!!busy} onName={async (auto, name) => { const v = await run('Aktualizuję plan…', async () => { await pelnySetFolderName(auto, name); return pelnyBuild() }); apply(v) }} />}
@@ -305,13 +306,13 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
     ? <button className="hook" disabled={!!busy || pick.size === 0 || !!scan} onClick={analyze}>Dalej: analiza</button>
     : stage === 2 ? <button className="hook" disabled={!!busy} onClick={() => go(3)}>Dalej: decyzje</button>
     : stage === 3 ? <button className="hook" disabled={!!busy} onClick={async () => apply(await run('Buduję plan…', pelnyBuild))}>Dalej: zbuduj plan</button>
-    : stage === 4 ? <button className="hook" disabled={!!busy || !view.plan} onClick={() => go(5)}>Dalej: kopia zapasowa</button>
-    : stage === 5 ? <button className="hook" disabled={!!busy} onClick={() => go(6)}>Dalej: wykonanie</button>
-    : stage === 6 ? <button className="hook" disabled={!!busy} onClick={() => go(7)}>Dalej: weryfikacja</button>
+    : stage === 4 ? <button className={dry && !view.stale.dry ? 'hook' : undefined} disabled={!!busy || !view.plan} onClick={() => go(5)}>Dalej: kopia zapasowa</button>
+    : stage === 5 ? <button disabled={!!busy} onClick={() => go(6)}>Dalej: wykonanie</button>
+    : stage === 6 ? <button disabled={!!busy} onClick={() => go(7)}>Dalej: weryfikacja</button>
     : null
 
   return (
-    <div className="dc" style={{ paddingBottom: 90 }}>
+    <div className="dc pp" style={{ paddingBottom: 90 }}>
       {stepper}
       <StageGuide stage={stage} />
       {busy.endsWith('…') && !scan && (
@@ -336,11 +337,10 @@ export function PelnyPorzadek({ say, onBusy }: { say: (m: string, kind?: 'ok' | 
       )}
       <div className="dock glass"><div className="row">
         {stage > 1 && <button disabled={!!busy} onClick={() => go(stage - 1)}>← Wstecz</button>}
-        <span className="muted" style={{ fontSize: 13 }}>
-          {view.analysis ? `${fmt(view.analysis.files)} plików · ${fmt(view.analysis.dupExtraFiles)} duplikatów` : 'wybierz dyski'}
-          {view.plan ? ` · plan v${view.plan.version}: ${fmt(view.plan.moves)} przeniesień, ${fmt(view.plan.dups)} duplikatów` : ''}
+        <span className="muted" style={{ fontSize: 13, flex: '1 1 0', minWidth: 160 }}>
+          {view.analysis ? `${cnt(view.analysis.files, 'plik', 'pliki', 'plików')} · ${cnt(view.analysis.dupExtraFiles, 'duplikat', 'duplikaty', 'duplikatów')}` : 'wybierz dyski'}
+          {view.plan ? ` · plan v${view.plan.version}: ${cnt(view.plan.moves, 'przeniesienie', 'przeniesienia', 'przeniesień')}, ${cnt(view.plan.dups, 'duplikat', 'duplikaty', 'duplikatów')} do kwarantanny` : ''}
         </span>
-        <span style={{ flex: 1 }} />
         {view.plan && <button title="Pokazuje raport do skopiowania. Nic nie zmienia." disabled={!!busy} onClick={showReport}>Raport tekstowy</button>}
         {view.analysis && !resetAsk && <button title="Czyści wybory i plan w kreatorze. Dyski, pliki i Księga dysków zostają bez zmian." disabled={!!busy} onClick={() => setResetAsk(true)}>Zacznij od nowa</button>}
         {resetAsk && <><span className="muted" style={{ fontSize: 13 }}>Wybory i plan znikną (dyski i księga zostają bez zmian).</span><button className="danger" onClick={async () => { setResetAsk(false); apply(await run('reset', pelnyReset)); setPick(new Set()) }}>Tak, zacznij od nowa</button><button onClick={() => setResetAsk(false)}>Nie</button></>}
@@ -355,7 +355,7 @@ const GUIDE: Record<number, [string, string, string, boolean]> = {
   1: ['Wybierasz dyski do porządkowania. „Skanuj” czyta wskazany dysk i zapisuje jego spis (nazwy, rozmiary, odciski SHA-256).', '„Dalej: analiza” porównuje pliki z zapisanego spisu i szuka duplikatów. Nie czyta dysków od nowa.', 'Nic na dyskach nie zostanie zmienione. Skan i analiza tylko czytają.', false],
   2: ['Oglądasz wyniki analizy: ile jest plików, duplikatów i jedynych egzemplarzy oraz w których folderach są kopie.', '„Dalej: decyzje” otwiera ustawienia. Nic jeszcze nie liczy ani nie rusza.', 'Nic na dyskach nie zostanie zmienione.', false],
   3: ['Decydujesz, które foldery zachować, które zbierać do uporządkowanych folderów, a które wykluczyć.', '„Dalej: zbuduj plan” układa listę kroków na papierze (przeniesienia i duplikaty) i sprawdza ją jako całość.', 'Nic na dyskach nie zostanie zmienione. Decyzje są zapisane tylko w programie.', false],
-  4: ['Plan to lista kroków do wykonania. „Próba na sucho” czyta pliki i sprawdza, czy każdy krok dałoby się wykonać.', '„Dalej: kopia zapasowa” przygotowuje zapasową kopię jedynych egzemplarzy, które plan przeniesie.', 'Nic na dyskach nie zostanie zmienione. Plan i próba działają tylko na papierze i w odczycie.', false],
+  4: ['Plan to lista kroków do wykonania. „Próba na sucho” zagląda na dyski i sprawdza, czy każdy krok dałoby się wykonać.', '„Dalej: kopia zapasowa” przygotowuje zapasową kopię jedynych egzemplarzy, które plan przeniesie.', 'Nic na dyskach nie zostanie zmienione. Plan i próba działają tylko na papierze i w odczycie.', false],
   5: ['Kopia zapasowa kopiuje jedyne egzemplarze, które plan przeniesie, na wskazany dysk i sprawdza je SHA-256.', '„Dalej: wykonanie” pozwala wreszcie ruszyć zdjęcia, ale dopiero po Twoim potwierdzeniu.', 'Zapisujemy tylko nowe kopie w folderze „_FIBO_kopia”. Oryginały nie są ruszane ani usuwane.', false],
   6: ['Tu plan jest wykonywany: zdjęcia są przenoszone, a duplikaty odkładane do kwarantanny. Start dopiero po zaznaczeniu zgody.', '„Dalej: weryfikacja” sprawdza wynik i pozwala wszystko cofnąć.', 'TAK, po kliknięciu „Zacznij wykonanie” pliki zostaną przeniesione, a duplikaty trafią do folderu „_FIBO_do_usuniecia”. Nic nie jest kasowane na stałe i można to cofnąć.', true],
   7: ['Weryfikacja sprawdza SHA-256 przeniesionych plików. Tu też możesz cofnąć wykonanie i posprzątać puste foldery.', 'To ostatni etap. Trwałe kasowanie kwarantanny jest osobną, jawną decyzją poza kreatorem.', 'Weryfikacja i raport tylko czytają. „Cofnij” przywraca pliki na stare miejsca. „Usuń zaznaczone do Kosza” usuwa tylko puste foldery z Twojej listy.', true],
@@ -364,7 +364,7 @@ function StageGuide({ stage }: { stage: number }) {
   const g = GUIDE[stage]
   if (!g) return null
   return (
-    <div className={`verdict ${g[3] ? 'warn' : 'ok'}`} role="note" aria-label="Co dzieje się na tym etapie" style={{ display: 'block' }}>
+    <div className={`verdict ${g[3] ? 'warn' : 'ok'}`} role="note" aria-label="Co dzieje się na tym etapie" style={{ display: 'block', marginBottom: 16 }}>
       <div><b>Co się teraz dzieje:</b> {g[0]}</div>
       <div><b>Co zrobi następny krok:</b> {g[1]}</div>
       <div><b>Czy coś zostanie zmienione:</b> {g[2]}</div>
@@ -440,7 +440,7 @@ function DirTable({ view, disks, onView, onErr, onlyCopiesDefault }: { view: Pel
         <select aria-label="Dysk" value={disk} onChange={(e) => setDisk(e.target.value)}><option value="">Wszystkie dyski</option>{view.disks.map((id) => <option key={id} value={id}>{dname(id)}</option>)}</select>
         <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}><input type="checkbox" checked={copies} onChange={(e) => setCopies(e.target.checked)} /> tylko z kopiami</label>
         <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}><input type="checkbox" checked={decided} onChange={(e) => setDecided(e.target.checked)} /> tylko z moją decyzją</label>
-        <span className="muted" style={{ fontSize: 13 }}>{fmt(total)} folderów</span>
+        <span className="muted" style={{ fontSize: 13 }}>{cnt(total, 'folder', 'foldery', 'folderów')}</span>
       </div>
       {rows.length === 0 && <p className="muted">Brak folderów dla tego filtra.</p>}
       <table>
@@ -500,7 +500,7 @@ function StepList({ view, names, onSkip }: { view: PelnyView; names: (id: string
   const [steps, setSteps] = useState<PelnyStep[]>([])
   const [total, setTotal] = useState(0)
   const ver = view.plan?.version
-  const dryKey = view.dry ? view.dry.steps.length : -1
+  const dryKey = view.dry ? view.dry.ok + view.dry.skipped + view.dry.blocked : -1
   const load = useCallback(async (offset: number) => {
     try { const [t, r] = await pelnySteps(kind || null, offset, 50); setTotal(t); setSteps((s) => (offset === 0 ? r : [...s, ...r])) } catch { /* plan jeszcze nie gotowy */ }
   }, [kind])
@@ -518,7 +518,7 @@ function StepList({ view, names, onSkip }: { view: PelnyView; names: (id: string
               <td>{s.kind === 'move' && s.dst ? <><bdi className="mono">{s.dst.rel}</bdi><div className="muted" style={{ fontSize: 12 }}>{names(s.dst.disk)}</div></> : s.wit ? <>zostaje: <bdi className="mono">{s.wit.rel}</bdi><div className="muted" style={{ fontSize: 12 }}>{names(s.wit.disk)}</div></> : null}</td>
               <td className="n">{size(s.size)}</td>
               <td>{s.status && <span className={`chip sm ${s.status === 'ok' ? 'ok' : 'warn'}`} title={s.why}>{s.status === 'ok' ? 'ok' : s.status === 'skip' ? 'pominięty' : 'zablokowany'}</span>}{s.why && <div className="muted" style={{ fontSize: 12 }}>{s.why}</div>}</td>
-              <td><input type="checkbox" aria-label={`Wykonaj krok dla ${s.src.rel}`} checked disabled={s.status === 'blocked'} onChange={() => onSkip([[s.src.disk, s.src.rel]], true)} /></td>
+              <td><input type="checkbox" aria-label={`Wykonaj krok dla ${s.src.rel}`} checked onChange={() => onSkip([[s.src.disk, s.src.rel]], true)} /></td>
             </tr>
           ))}
         </tbody></table>
@@ -562,7 +562,7 @@ function BackupStage({ view, names, onErr }: { view: PelnyView; names: (id: stri
       {!b?.running && out?.kind === 'Halted' && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div><b>Wstrzymano (nic nie zostało ruszone):</b> {out.value}</div></div>}
       {!b?.running && out?.kind === 'Cancelled' && <div className="verdict warn" role="status"><span style={{ fontSize: 22 }}>!</span><div>Przerwano. To, co skopiowano, zostaje; „Wznów” dokończy od miejsca przerwania.</div></div>}
       {!b?.running && b?.ready && p && p.backupFiles > 0 && (
-        <div className="verdict ok" role="status"><span style={{ fontSize: 20 }}>✓</span><div><b>Kopia zapasowa gotowa i sprawdzona ponownie.</b> {fmt(b.done)} plików skopiowanych{b.skipped ? `, ${fmt(b.skipped)} pominiętych (zmienione od analizy albo tylko w chmurze: ich przeniesienie też zostanie pominięte)` : ''}. Przeniesienia i kwarantanna dojdą w następnym kroku.</div></div>
+        <div className="verdict ok" role="status"><span style={{ fontSize: 20 }}>✓</span><div><b>Kopia zapasowa gotowa i sprawdzona ponownie.</b> {fmt(b.done)} plików skopiowanych{b.skipped ? `, ${fmt(b.skipped)} pominiętych (zmienione od analizy albo tylko w chmurze: ich przeniesienie też zostanie pominięte)` : ''}. Możesz przejść do wykonania (etap 6).</div></div>
       )}
       {!b?.running && b && !b.ready && b.halted && !out && <p className="muted" style={{ fontSize: 13 }}>Poprzednia próba została wstrzymana: {b.halted}</p>}
     </>
@@ -582,14 +582,18 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
   const refresh = useCallback(async () => { try { const r = await pelnyExecState(); if (alive.current) setX(r) } catch (e) { onErr(String(e)) } }, [onErr])
   useEffect(() => { alive.current = true; refresh(); return () => { alive.current = false } }, [refresh, view.plan?.version])
   useEffect(() => { if (!x?.running) return; const t = setInterval(refresh, 1000); return () => clearInterval(t) }, [x?.running, refresh])
+  // Sprawdzanie i cofanie potrafią trwać godzinami: do końca polecenia odpytujemy postęp i blokujemy przyciski.
+  const [long, setLong] = useState<'' | 'verify' | 'undo'>('')
+  useEffect(() => { if (!long) return; const t = setInterval(refresh, 1000); return () => clearInterval(t) }, [long, refresh])
   const pr = x?.progress
+  const actLong = async (what: 'verify' | 'undo', f: () => Promise<PelnyExec>) => { setLong(what); await act(f); setLong('') }
   const act = async (f: () => Promise<PelnyExec>) => { try { const r = await f(); setX(r) } catch (e) { onErr(String(e)) } }
   const out = x?.outcome
   if (stage === 6) return (
     <>
       <div className="head"><div><h1 className="h1">Wykonanie</h1><p className="sub">Plan jest wykonywany partiami. Przed KAŻDYM krokiem program sprawdza, że plik się nie zmienił, a przed każdym duplikatem, że kopia, która zostaje, istnieje i ma tę samą zawartość (SHA-256 liczone na bieżąco).</p></div></div>
       <div className="verdict warn" role="note"><span style={{ fontSize: 22 }}>!</span><div>
-        <b>Co się stanie po starcie:</b> jedyne egzemplarze z folderów zbiorczych zostaną przeniesione do uporządkowanych folderów, a ich oryginały oraz zbędne duplikaty trafią do folderu „_FIBO_do_usuniecia” na swoim dysku. <b>Nic nie jest kasowane</b>, a całość można cofnąć w etapie 7. Zdjęcia z biblioteki FIBO są na razie pomijane.</div></div>
+        <b>Co się stanie po starcie:</b> jedyne egzemplarze z folderów zbiorczych zostaną przeniesione do uporządkowanych folderów, a ich oryginały oraz zbędne duplikaty trafią do folderu „_FIBO_do_usuniecia” na swoim dysku. <b>Nic nie jest kasowane</b>, a całość można cofnąć w etapie 7. Zdjęcia z biblioteki FIBO zachowują opisy, tagi i albumy; te, których biblioteka nie mogłaby potem znaleźć, zostają na miejscu i zobaczysz je na liście pominiętych.</div></div>
       {x?.whyNot && !x.running && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div>{x.whyNot}</div></div>}
       <div className="sec">
         {!x?.running && x?.canStart && !sure && <p className="muted" style={{ margin: '0 0 8px', fontSize: 13 }}>Przycisk „Zacznij wykonanie” jest nieaktywny, dopóki nie zaznaczysz zgody poniżej.</p>}
@@ -621,7 +625,7 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
       {!x?.running && out?.kind === 'Halted' && <div className="verdict warn" role="alert"><span style={{ fontSize: 22 }}>!</span><div><b>Wstrzymano (nic nie zostało utracone):</b> {out.value}</div></div>}
       {!x?.running && out?.kind === 'Cancelled' && <div className="verdict warn" role="status"><span style={{ fontSize: 22 }}>!</span><div>Przerwano. Wykonane kroki zostają, „Wznów wykonanie” dokończy od miejsca przerwania.</div></div>}
       {!x?.running && x?.finished && (
-        <div className="verdict ok" role="status"><span style={{ fontSize: 20 }}>✓</span><div><b>Wykonanie zakończone:</b> {fmt(x.done)} kroków, {fmt(x.skipped)} pominiętych. Przejdź do weryfikacji.</div></div>
+        <div className="verdict ok" role="status"><span style={{ fontSize: 20 }}>✓</span><div><b>Wykonanie zakończone:</b> {cnt(x.done, 'krok', 'kroki', 'kroków')}, pominięte: {fmt(x.skipped)}. Przejdź do weryfikacji.</div></div>
       )}
       {x && x.skipReasons.length > 0 && <div className="sec"><b>Pominięte kroki</b><ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>{x.skipReasons.map(([w, n]) => <li key={w}>{fmt(n)}: {w}</li>)}</ul></div>}
     </>
@@ -631,17 +635,25 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
       <div className="head"><div><h1 className="h1">Weryfikacja i raport</h1><p className="sub">Sprawdzam, że każdy wykonany krok ma żywy egzemplarz o właściwym SHA-256, a oryginały leżą w kwarantannie. Stąd można też cofnąć porządki.</p></div></div>
       <div className="sec">
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button className="hook" title="Liczy SHA-256 przeniesionych plików i porównuje z oryginałem. Tylko odczyt." disabled={!x || x.running || x.done === 0} onClick={() => act(pelnyVerify)}>Sprawdź wynik (SHA-256)</button>
+          <button className="hook" title="Liczy SHA-256 przeniesionych plików i porównuje z oryginałem. Tylko odczyt." disabled={!x || x.running || !!long || x.done === 0} onClick={() => actLong('verify', pelnyVerify)}>Sprawdź wynik (SHA-256)</button>
           <button onClick={onReport}>Raport tekstowy</button>
-          {!undoAsk && <button title="Przywraca przeniesione pliki na stare miejsca. Najpierw poprosi o potwierdzenie." disabled={!x || x.running || x.done === 0} onClick={() => setUndoAsk(true)}>Cofnij porządki</button>}
-          {undoAsk && <><span className="muted" style={{ fontSize: 13 }}>Oryginały wrócą na dawne miejsca; nowe egzemplarze trafią do kwarantanny cofnięcia (nic nie jest kasowane).</span><button className="danger" onClick={async () => { setUndoAsk(false); await act(() => pelnyUndo(null)) }}>Tak, cofnij wszystko</button><button onClick={() => setUndoAsk(false)}>Nie</button></>}
+          {!undoAsk && <button title="Przywraca przeniesione pliki na stare miejsca. Najpierw poprosi o potwierdzenie." disabled={!x || x.running || !!long || x.done === 0} onClick={() => setUndoAsk(true)}>Cofnij porządki</button>}
+          {undoAsk && <><span className="muted" style={{ fontSize: 13 }}>Oryginały wrócą na dawne miejsca; nowe egzemplarze trafią do kwarantanny cofnięcia (nic nie jest kasowane).</span><button className="danger" onClick={async () => { setUndoAsk(false); await actLong('undo', () => pelnyUndo(null)) }}>Tak, cofnij wszystko</button><button onClick={() => setUndoAsk(false)}>Nie</button></>}
         </div>
+        {long && (
+          <ProgressPanel key={long}
+            title={long === 'verify' ? 'Sprawdzam pliki (SHA-256)' : 'Cofam porządki'} indeterminate={pr?.phase !== 'verify'}
+            done={pr?.done} total={pr?.total} bytesDone={pr?.bytesDone} bytesTotal={pr?.bytesTotal} current={pr?.current}
+            onCancel={long === 'verify' ? () => pelnyExecControl('cancel') : undefined} cancelLabel="Przerwij sprawdzanie"
+            note={long === 'verify' ? 'Tylko odczyt. Program czyta każdy uporządkowany plik w całości, więc przy dużym archiwum potrwa to długo.' : 'Pliki wracają na dawne miejsca, nic nie jest kasowane.'}
+          />
+        )}
         {x && <p className="muted" style={{ margin: '8px 0 0', fontSize: 13 }}>Wykonane kroki: {fmt(x.done)}, pominięte: {fmt(x.skipped)}, cofnięte: {fmt(x.undone)} z {fmt(x.total)}.</p>}
       </div>
       <div className="sec">
         <h2 className="h2" style={{ margin: '0 0 6px' }}>Puste foldery</h2>
         <p className="muted" style={{ fontSize: 13, margin: '0 0 8px' }}>Po przeniesieniach zostają puste foldery źródłowe. Pokażę tylko te, które są naprawdę puste (bez żadnego pliku, także ukrytego). Nic nie zniknie, dopóki nie klikniesz „Usuń zaznaczone do Kosza”.</p>
-        <button disabled={!x || x.running || x.done === 0} onClick={async () => { try { setSwept(null); const r = await pelnyEmptyList(); setEmpties(r); setEmptyOff(new Set()) } catch (e) { onErr(String(e)) } }}>Pokaż puste foldery</button>
+        <button disabled={!x || x.running || !!long || x.done === 0} onClick={async () => { try { setSwept(null); const r = await pelnyEmptyList(); setEmpties(r); setEmptyOff(new Set()) } catch (e) { onErr(String(e)) } }}>Pokaż puste foldery</button>
         {empties && empties.length === 0 && <p className="muted" style={{ fontSize: 13 }}>Nie ma pustych folderów do sprzątnięcia.</p>}
         {empties && empties.length > 0 && (
           <>
@@ -663,7 +675,7 @@ function ExecStage({ view, stage, onErr, onReport }: { view: PelnyView; stage: n
       )}
       {x?.undo && (
         <div className={`verdict ${x.undo.problems.length ? 'warn' : 'ok'}`} role="status"><span style={{ fontSize: 22 }}>{x.undo.problems.length ? '!' : '✓'}</span><div>
-          <b>Cofnięto {fmt(x.undo.restored)} kroków.</b>
+          <b>Cofnięto {cnt(x.undo.restored, 'krok', 'kroki', 'kroków')}.</b>
           {x.undo.problems.length > 0 && <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>{x.undo.problems.slice(0, 30).map((p, i) => <li key={i}>{p}</li>)}</ul>}
         </div></div>
       )}

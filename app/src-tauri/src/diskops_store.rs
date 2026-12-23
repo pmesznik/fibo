@@ -34,7 +34,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Po zaniku prądu ostatnia linia może być urwana: zaczynamy nowy wpis od nowej linii, żeby go nie skleić z resztką.
-fn ensure_newline(path: &Path) {
+pub(crate) fn ensure_newline(path: &Path) {
     use std::io::{Read, Seek, SeekFrom};
     if let Ok(mut f) = File::open(path) {
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);

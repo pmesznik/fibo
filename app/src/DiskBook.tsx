@@ -175,7 +175,7 @@ export function DiskBook({ say, onBusy }: { say: (m: string, kind?: 'ok' | 'err'
             </div>
             {statsLine(d.stats) && <p className="muted" style={{ fontSize: 12.5, margin: '0 0 8px' }}>{statsLine(d.stats)}</p>}
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className="hook" disabled={!d.online || scanning || !d.nowAt} title={d.online ? 'Czyta ten dysk i zapisuje jego spis w księdze. Nie zmienia, nie przenosi i nie usuwa żadnego pliku.' : 'Podłącz dysk, żeby go przeskanować'} onClick={() => d.nowAt && start([d.nowAt])}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
+              <button className={d.lastScan ? undefined : 'hook'} disabled={!d.online || scanning || !d.nowAt} title={d.online ? 'Czyta ten dysk i zapisuje jego spis w księdze. Nie zmienia, nie przenosi i nie usuwa żadnego pliku.' : 'Podłącz dysk, żeby go przeskanować'} onClick={() => d.nowAt && start([d.nowAt])}>{d.lastScan ? 'Skanuj ponownie' : 'Skanuj'}</button>
               <button title="Zmienia tylko nazwę dysku w księdze. Dysk i pliki zostają bez zmian." disabled={scanning} onClick={() => setRename({ id: d.id, v: d.name })}>Zmień nazwę</button>
               {forgetId === d.id
                 ? <><button className="danger" onClick={async () => { try { await bookForget(d.id); setForgetId(null); reload() } catch (x) { say(String(x), 'err') } }}>Tak, zapomnij ten dysk</button><button onClick={() => setForgetId(null)}>Nie</button></>
